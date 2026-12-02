@@ -320,7 +320,7 @@ pub fn analyze(
                 &user,
                 proposal_schema(),
             );
-            match client.create(&req) {
+            match client.call("analyst", &req) {
                 Ok(resp) => match crate::subagent::first_json(&resp) {
                     Some(p) => {
                         let file = p["proposed_change"]["file"].as_str().unwrap_or("none");

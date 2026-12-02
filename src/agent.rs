@@ -332,7 +332,9 @@ impl Agent {
         })
     }
 
-    fn call_main(&mut self) -> Result<crate::api::ApiResponse, ApiError> {
+    /// One main-conversation round trip. Returns the response and whether
+    /// its text was already printed while streaming.
+    fn call_main(&mut self) -> Result<(crate::api::ApiResponse, bool), ApiError> {
         let req = self.request();
         let new = crate::record::transcript::delta(&self.messages, self.sent_main);
         let req_seq = self.rec.record(json!({
@@ -342,7 +344,26 @@ impl Agent {
             "new_messages": new,
         }));
         self.sent_main = self.messages.len();
-        let res = self.client.create(&req);
+        let client = self.client.clone();
+        let role = if self.mode == Mode::Chat {
+            "main"
+        } else {
+            "replay"
+        };
+        let mut streamed = false;
+        let res = if self.cfg.stream && self.mode == Mode::Chat {
+            let out = &mut self.out;
+            client.stream(role, &req, &mut |t| {
+                streamed = true;
+                let _ = write!(out, "{t}");
+                let _ = out.flush();
+            })
+        } else {
+            client.call(role, &req)
+        };
+        if streamed {
+            self.say("");
+        }
         match &res {
             Ok(r) => {
                 self.stats.input_tokens += r.input_tokens().unwrap_or(0);
@@ -360,7 +381,7 @@ impl Agent {
                 }));
             }
         }
-        res
+        res.map(|r| (r, streamed))
     }
 
     fn run_loop(&mut self, src: &mut dyn LineSource) {
@@ -368,7 +389,7 @@ impl Agent {
         self.stats.completed = false;
         loop {
             steps += 1;
-            let resp = match self.call_main() {
+            let (resp, streamed) = match self.call_main() {
                 Ok(r) => r,
                 Err(e) => {
                     self.say(&format!("[error] API request failed: {e}"));
@@ -393,7 +414,9 @@ impl Agent {
                 .push(json!({"role": "assistant", "content": content.clone()}));
             let text = resp.text();
             if !text.trim().is_empty() {
-                self.say(&text);
+                if !streamed {
+                    self.say(&text);
+                }
                 self.stats.final_text = text.clone();
             }
             let tool_uses: Vec<Value> = content

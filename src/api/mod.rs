@@ -2,6 +2,7 @@
 //! a scripted fake for tests.
 
 pub mod http;
+pub mod stream;
 
 use serde_json::Value;
 use std::sync::Mutex;
@@ -66,6 +67,28 @@ impl ApiError {
 
 pub trait MessagesClient: Send + Sync {
     fn create(&self, request: &Value) -> Result<ApiResponse, ApiError>;
+
+    /// `create`, tagged with who is asking (`main`, `diagnosis`, `prefill`,
+    /// `grader`, `analyst`, ...) so a metering wrapper can attribute usage.
+    fn call(&self, _role: &str, request: &Value) -> Result<ApiResponse, ApiError> {
+        self.create(request)
+    }
+
+    /// Like `call`, but text deltas are handed to `on_text` as they arrive.
+    /// The default delivers the whole text at once.
+    fn stream(
+        &self,
+        role: &str,
+        request: &Value,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<ApiResponse, ApiError> {
+        let r = self.call(role, request)?;
+        let t = r.text();
+        if !t.is_empty() {
+            on_text(&t);
+        }
+        Ok(r)
+    }
 }
 
 /// Scripted fake: returns queued responses in order, records requests.

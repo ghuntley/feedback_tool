@@ -28,6 +28,7 @@ pub struct Config {
     pub bash_max_timeout_secs: u64,
     pub max_steps: u32,
     pub feedback_sync: bool,
+    pub stream: bool,
     pub replay_sandbox: String,
     pub diagnosis_deadline_secs: u64,
     pub prefill_deadline_secs: u64,
@@ -105,6 +106,7 @@ impl Config {
             bash_max_timeout_secs: num("FEEDBACK_TOOL_BASH_MAX_TIMEOUT_SECS", 600),
             max_steps: num("FEEDBACK_TOOL_MAX_STEPS", 25),
             feedback_sync: flag("FEEDBACK_TOOL_FEEDBACK_SYNC", false),
+            stream: flag("FEEDBACK_TOOL_STREAM", true),
             replay_sandbox: var("FEEDBACK_TOOL_REPLAY_SANDBOX").unwrap_or_else(|| "bwrap".into()),
             diagnosis_deadline_secs: 60,
             prefill_deadline_secs: 15,
@@ -123,6 +125,7 @@ impl Config {
         c.pitfalls = false;
         c.confirm = false;
         c.feedback_sync = true;
+        c.stream = false;
         c.model = "claude-opus-5-5".into();
         c.subagent_model = "claude-haiku-5-5".into();
         c.backstop = BackstopConfig::default();

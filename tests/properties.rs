@@ -658,3 +658,57 @@ fn metric_rate_bounds(tc: TestCase) {
         }
     }
 }
+
+#[hegel::test]
+fn stream_accumulator_rebuilds_the_message(tc: TestCase) {
+    use feedback_tool::api::stream::{StreamAccumulator, encode_sse, read_sse};
+    let n: usize = tc.draw(gs::integers::<usize>().min_value(0).max_value(4));
+    let mut content = vec![];
+    for i in 0..n {
+        if tc.draw(gs::booleans()) {
+            let t: String = tc.draw(gs::text().min_size(1).max_size(60));
+            content.push(json!({"type": "text", "text": t}));
+        } else {
+            let k: String = tc.draw(gs::text().min_size(1).max_size(8));
+            let v: String = tc.draw(gs::text().max_size(40));
+            let num: i64 = tc.draw(gs::integers::<i64>());
+            content.push(
+                json!({"type": "tool_use", "id": format!("t{i}"), "name": "bash_tool",
+                                "input": {k: v, "n": num, "nested": {"flag": true}}}),
+            );
+        }
+    }
+    let stop = if content.iter().any(|b| b["type"] == "tool_use") {
+        "tool_use"
+    } else {
+        "end_turn"
+    };
+    let msg = json!({"id": "m", "type": "message", "role": "assistant", "stop_reason": stop,
+                     "content": content, "usage": {"input_tokens": 7, "output_tokens": 3}});
+    let chunk: usize = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
+    let cap: usize = tc.draw(gs::integers::<usize>().min_value(1).max_value(64));
+    let sse = encode_sse(&msg, chunk);
+    let mut acc = StreamAccumulator::new();
+    let mut seen = String::new();
+    let reader = std::io::BufReader::with_capacity(cap, sse.as_bytes());
+    read_sse(reader, |d| acc.feed(d, &mut |t| seen.push_str(t))).unwrap();
+    let got = acc.finish().unwrap();
+    assert_eq!(got["content"], msg["content"]);
+    assert_eq!(got["stop_reason"], msg["stop_reason"]);
+    assert_eq!(got["usage"], msg["usage"]);
+    let want: String = msg["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .map(|b| b["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(seen, want, "every text delta reaches the caller, in order");
+    // cutting the stream anywhere before message_stop is never accepted
+    let cut = sse.rfind("event: message_stop").unwrap();
+    let at: usize = tc.draw(gs::integers::<usize>().min_value(0).max_value(cut));
+    let at = (0..=at).rev().find(|i| sse.is_char_boundary(*i)).unwrap();
+    let mut acc = StreamAccumulator::new();
+    let r = read_sse(sse[..at].as_bytes(), |d| acc.feed(d, &mut |_| {}));
+    assert!(r.is_err() || acc.finish().is_err());
+}

@@ -318,6 +318,7 @@ pub fn table_csv(db: &Db, table: &str) -> anyhow::Result<Vec<u8>> {
         "interviews",
         "replay_runs",
         "pitfalls",
+        "usage",
     ];
     anyhow::ensure!(
         OK.contains(&table),

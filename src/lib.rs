@@ -20,4 +20,5 @@ pub mod repl;
 pub mod replay;
 pub mod subagent;
 pub mod tools;
+pub mod usage;
 pub mod util;

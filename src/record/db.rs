@@ -7,6 +7,7 @@ use std::path::Path;
 pub const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_init.sql"),
     include_str!("migrations/002_fingerprint_status_time.sql"),
+    include_str!("migrations/003_usage.sql"),
 ];
 
 pub struct Db {

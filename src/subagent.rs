@@ -127,12 +127,13 @@ pub fn request(model: &str, max_tokens: u32, system: &str, user: &str, schema: V
 /// Call with a hard deadline (the call runs on a helper thread).
 pub fn call_with_deadline(
     client: Arc<dyn MessagesClient>,
+    role: &'static str,
     req: Value,
     deadline: Duration,
 ) -> Result<ApiResponse, ApiError> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(client.create(&req));
+        let _ = tx.send(client.call(role, &req));
     });
     rx.recv_timeout(deadline).unwrap_or_else(|_| {
         Err(ApiError::Other(format!(
@@ -196,7 +197,7 @@ pub fn diagnose(
         &build_user_message(ctx, true),
         diagnosis_schema(),
     );
-    match call_with_deadline(client, req, deadline) {
+    match call_with_deadline(client, "diagnosis", req, deadline) {
         Err(e) => DiagnosisOutcome {
             status: "api_error".into(),
             diagnosis: None,
@@ -252,7 +253,7 @@ pub fn prefill(
         &build_user_message(ctx, false),
         prefill_schema(),
     );
-    let resp = call_with_deadline(client, req, deadline).map_err(|e| e.to_string())?;
+    let resp = call_with_deadline(client, "prefill", req, deadline).map_err(|e| e.to_string())?;
     first_json(&resp)
         .and_then(|v| v["problem_prefill"].as_str().map(str::to_string))
         .filter(|s| !s.trim().is_empty())

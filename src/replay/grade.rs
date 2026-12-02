@@ -48,7 +48,7 @@ pub fn grade(
         g.user_prompt, g.problem, g.desired_outcome, g.sandbox_limited, g.digest
     );
     let req = crate::subagent::request(model, 512, system, &user, schema());
-    let resp = crate::subagent::call_with_deadline(client, req, Duration::from_secs(60))
+    let resp = crate::subagent::call_with_deadline(client, "grader", req, Duration::from_secs(60))
         .map_err(|e| e.to_string())?;
     let v = crate::subagent::first_json(&resp).ok_or("unparsable grader output")?;
     let verdict = v["verdict"]

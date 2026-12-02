@@ -38,6 +38,9 @@ struct ChatArgs {
     /// Run the diagnosis inline instead of in the background.
     #[arg(long, global = true)]
     feedback_sync: bool,
+    /// Wait for whole replies instead of streaming them (FEEDBACK_TOOL_STREAM=0).
+    #[arg(long, global = true)]
+    no_stream: bool,
     /// Main model (FEEDBACK_TOOL_MODEL).
     #[arg(long, global = true)]
     model: Option<String>,
@@ -68,6 +71,15 @@ enum Cmd {
     },
     /// The failure metric per prompt version (same as analyze --by-version).
     Metrics,
+    /// Token usage and estimated cost per model and role (every API call).
+    Usage {
+        /// Only calls at or after this RFC 3339 time.
+        #[arg(long)]
+        since: Option<String>,
+        /// Only one chat session.
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Export CSV derived from SQLite.
     Export {
         #[arg(long)]
@@ -196,15 +208,23 @@ enum ReplaySub {
     },
 }
 
-fn client(cfg: &Config) -> anyhow::Result<Arc<dyn MessagesClient>> {
+/// The HTTP client wrapped in usage metering (one `usage` row per call).
+fn client(
+    cfg: &Config,
+    session: Option<String>,
+    source: &str,
+) -> anyhow::Result<Arc<dyn MessagesClient>> {
     let key = std::env::var("ANTHROPIC_API_KEY")
         .ok()
         .filter(|k| !k.is_empty())
         .context("ANTHROPIC_API_KEY is not set")?;
-    Ok(Arc::new(HttpClient::new(
-        &cfg.base_url,
-        &key,
-        &cfg.api_version,
+    let http = Arc::new(HttpClient::new(&cfg.base_url, &key, &cfg.api_version)?);
+    record::ensure_private_dir(&cfg.data_dir)?;
+    Ok(Arc::new(usage::Metered::new(
+        http,
+        &cfg.data_dir.join("feedback.db"),
+        session,
+        source,
     )?))
 }
 
@@ -229,6 +249,9 @@ fn main() -> anyhow::Result<()> {
     if a.feedback_sync {
         cfg.feedback_sync = true;
     }
+    if a.no_stream {
+        cfg.stream = false;
+    }
     if let Some(m) = &a.model {
         cfg.model = m.clone();
     }
@@ -248,7 +271,11 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             let prompts = Prompts::load(cfg.prompts_dir.as_deref())?;
-            let c = if no_llm { None } else { Some(client(&cfg)?) };
+            let c = if no_llm {
+                None
+            } else {
+                Some(client(&cfg, None, "analyze")?)
+            };
             let opts = analyze::AnalyzeOpts {
                 since,
                 min_count,
@@ -259,11 +286,21 @@ fn main() -> anyhow::Result<()> {
             };
             print!("{}", analyze::analyze(&db, &opts, &prompts, c)?);
             println!("\n{}", metrics::render(&metrics::by_version(&db)?));
+            print!("\n{}", usage::render(&usage::rollup(&db, None, None)?));
             Ok(())
         }
         Cmd::Metrics => {
             let db = open_db(&cfg)?;
             print!("{}", metrics::render(&metrics::by_version(&db)?));
+            print!("\n{}", usage::render(&usage::rollup(&db, None, None)?));
+            Ok(())
+        }
+        Cmd::Usage { since, session } => {
+            let db = open_db(&cfg)?;
+            print!(
+                "{}",
+                usage::render(&usage::rollup(&db, since.as_deref(), session.as_deref())?)
+            );
             Ok(())
         }
         Cmd::Export {
@@ -392,7 +429,7 @@ fn main() -> anyhow::Result<()> {
                 budget_tokens,
                 verbose,
             };
-            let (_, text) = replay::run_replay(&cfg, client(&cfg)?, &opts)?;
+            let (_, text) = replay::run_replay(&cfg, client(&cfg, None, "replay")?, &opts)?;
             print!("{text}");
             Ok(())
         }
@@ -422,7 +459,7 @@ fn main() -> anyhow::Result<()> {
                 write_baseline,
                 verbose,
             };
-            let (text, ok) = eval::run_eval(&cfg, client(&cfg)?, &opts)?;
+            let (text, ok) = eval::run_eval(&cfg, client(&cfg, None, "eval")?, &opts)?;
             print!("{text}");
             anyhow::ensure!(ok, "eval regression gate failed");
             Ok(())
@@ -468,8 +505,8 @@ fn eval_validate(dir: &std::path::Path) -> anyhow::Result<()> {
 }
 
 fn chat(cfg: Config, echo: bool) -> anyhow::Result<()> {
-    let client = client(&cfg)?;
     let session_id = util::new_id("s");
+    let client = client(&cfg, Some(session_id.clone()), "chat")?;
     let redactor = Redactor::from_env();
     let rec = Arc::new(Recorder::open(
         &cfg.data_dir,
