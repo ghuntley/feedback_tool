@@ -96,6 +96,10 @@ impl TranscriptView {
                 && r["conv"] == conv
                 && let Some(a) = r["new_messages"].as_array()
             {
+                // a compaction replaces the whole history
+                if r["reset"] == true {
+                    out.clear();
+                }
                 out.extend(a.iter().cloned());
             }
         }
@@ -176,6 +180,28 @@ pub fn delta(messages: &[Value], already: usize) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_request_replaces_earlier_history() {
+        let rec = |seq: i64, reset: bool, msgs: Vec<Value>| json!({"seq": seq, "type": "api_request", "conv": "main", "reset": reset, "new_messages": msgs});
+        let v = TranscriptView::from_records(vec![
+            rec(1, false, vec![json!({"role": "user", "content": "a"})]),
+            rec(2, false, vec![json!({"role": "assistant", "content": "b"})]),
+            rec(
+                3,
+                true,
+                vec![json!({"role": "user", "content": "summary+c"})],
+            ),
+            rec(4, false, vec![json!({"role": "assistant", "content": "d"})]),
+        ]);
+        assert_eq!(v.messages("main", 2).len(), 2);
+        let after: Vec<_> = v
+            .messages("main", 10)
+            .iter()
+            .map(|m| m["content"].clone())
+            .collect();
+        assert_eq!(after, vec![json!("summary+c"), json!("d")]);
+    }
 
     #[test]
     fn strip_thinking_removes_only_thinking_blocks() {

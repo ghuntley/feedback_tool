@@ -29,6 +29,10 @@ pub struct Config {
     pub max_steps: u32,
     pub feedback_sync: bool,
     pub stream: bool,
+    /// Compact the conversation before a turn once the last request's prompt exceeds this many tokens.
+    pub context_tokens: i64,
+    /// Recent user turns kept verbatim when compacting.
+    pub compact_keep_turns: usize,
     pub replay_sandbox: String,
     pub diagnosis_deadline_secs: u64,
     pub prefill_deadline_secs: u64,
@@ -107,6 +111,8 @@ impl Config {
             max_steps: num("FEEDBACK_TOOL_MAX_STEPS", 25),
             feedback_sync: flag("FEEDBACK_TOOL_FEEDBACK_SYNC", false),
             stream: flag("FEEDBACK_TOOL_STREAM", true),
+            context_tokens: num("FEEDBACK_TOOL_CONTEXT_TOKENS", 700_000),
+            compact_keep_turns: num("FEEDBACK_TOOL_COMPACT_KEEP_TURNS", 2),
             replay_sandbox: var("FEEDBACK_TOOL_REPLAY_SANDBOX").unwrap_or_else(|| "bwrap".into()),
             diagnosis_deadline_secs: 60,
             prefill_deadline_secs: 15,

@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod analyze;
 pub mod api;
+pub mod compact;
 pub mod config;
 pub mod detect;
 pub mod env;

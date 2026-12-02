@@ -133,6 +133,10 @@ pub struct Agent {
     pub stats: RunStats,
     out: Box<dyn Write + Send>,
     replay_seq: i64,
+    /// Prompt size (input + cache tokens) of the last main request.
+    last_prompt_tokens: i64,
+    /// The next main request starts from a compacted history.
+    reset_next: bool,
 }
 
 pub struct AgentInit {
@@ -226,6 +230,8 @@ impl Agent {
             stats: RunStats::default(),
             out,
             replay_seq: 0,
+            last_prompt_tokens: 0,
+            reset_next: false,
         }
     }
 
@@ -267,6 +273,7 @@ impl Agent {
                     }
                     self.say(&h)
                 }
+                "compact" => self.compact("manual"),
                 "exit" | "quit" => return Control::Exit,
                 "skip" | "abort" => self.say("nothing to skip: no interview is running"),
                 _ => self.say("unknown command. try /help"),
@@ -279,6 +286,9 @@ impl Agent {
 
     /// Run one user turn to completion.
     pub fn user_turn(&mut self, line: &str, src: &mut dyn LineSource) {
+        if self.mode == Mode::Chat && self.last_prompt_tokens > self.cfg.context_tokens {
+            self.compact("auto");
+        }
         self.turn += 1;
         let turn = self.turn;
         if self.mode == Mode::Chat && self.cfg.frustration_heuristic {
@@ -304,6 +314,48 @@ impl Agent {
         if self.mode == Mode::Chat {
             self.after_turn_interviews(src);
         }
+    }
+
+    /// Replace all but the last few turns with a summary. Runs between turns
+    /// only, so no tool call is in flight and every kept turn is complete.
+    fn compact(&mut self, reason: &str) {
+        let Some(cut) = crate::compact::cut_point(&self.messages, self.cfg.compact_keep_turns)
+        else {
+            if reason == "manual" {
+                self.say("[context] nothing to compact yet");
+            }
+            return;
+        };
+        let rendered = crate::compact::render(&self.messages[..cut]);
+        let summary = crate::compact::summarize(
+            self.client.clone(),
+            &self.cfg.subagent_model,
+            self.prompts.get("compaction.md"),
+            &rendered,
+            Duration::from_secs(120),
+        );
+        let (text, ok) = match summary {
+            Ok(t) => (t, true),
+            Err(e) => (
+                format!(
+                    "({cut} earlier messages were dropped because summarizing them failed: {e})"
+                ),
+                false,
+            ),
+        };
+        let before = self.last_prompt_tokens;
+        self.rec.record(json!({
+            "type": "compaction", "reason": reason, "turn": self.turn, "dropped_messages": cut,
+            "summary_ok": ok, "prompt_tokens_before": before, "summary": text,
+        }));
+        self.messages = crate::compact::apply(&self.messages, cut, &text);
+        self.sent_main = 0;
+        self.reset_next = true;
+        self.last_prompt_tokens = 0;
+        self.say(&format!(
+            "[context] {reason} compaction: {cut} earlier messages {} ({before} prompt tokens before)",
+            if ok { "summarized" } else { "dropped" }
+        ));
     }
 
     fn push_user_text(&mut self, text: &str) {
@@ -341,7 +393,7 @@ impl Agent {
             "type": "api_request", "conv": "main", "role": "main", "model": self.cfg.model,
             "max_tokens": self.cfg.max_tokens, "system_sha": &sha256_hex(self.system.as_bytes())[..16],
             "tools_sha": &sha256_hex(self.tools.to_string().as_bytes())[..16], "attempt": 1,
-            "new_messages": new,
+            "new_messages": new, "reset": std::mem::take(&mut self.reset_next),
         }));
         self.sent_main = self.messages.len();
         let client = self.client.clone();
@@ -368,6 +420,15 @@ impl Agent {
             Ok(r) => {
                 self.stats.input_tokens += r.input_tokens().unwrap_or(0);
                 self.stats.output_tokens += r.output_tokens().unwrap_or(0);
+                let u = &r.body["usage"];
+                self.last_prompt_tokens = [
+                    "input_tokens",
+                    "cache_creation_input_tokens",
+                    "cache_read_input_tokens",
+                ]
+                .iter()
+                .map(|k| u[k].as_i64().unwrap_or(0))
+                .sum();
                 self.rec.record(json!({
                     "type": "api_response", "conv": "main", "req_seq": req_seq, "latency_ms": r.latency_ms,
                     "http_status": r.http_status, "stop_reason": r.stop_reason(), "usage": r.body["usage"],
@@ -393,6 +454,9 @@ impl Agent {
                 Ok(r) => r,
                 Err(e) => {
                     self.say(&format!("[error] API request failed: {e}"));
+                    if e.to_string().contains("too long") {
+                        self.say("[hint] the conversation may be too long; try /compact");
+                    }
                     // keep roles alternating: roll back a bare user line, or
                     // close a tool_result message with a placeholder reply
                     let last_is_text = self

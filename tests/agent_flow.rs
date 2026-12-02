@@ -496,3 +496,74 @@ fn model_report_after_streak_reset_is_still_deduped() {
         format!("already recorded for this streak (id {})", ev[0].0)
     );
 }
+
+#[test]
+fn long_session_compacts_older_turns_and_keeps_tool_pairs_valid() {
+    let c = Arc::new(ScriptedClient::queue(
+        vec![
+            fake::bash("t1", "echo one"),
+            fake::text("first done"),
+            fake::text("second done"),
+            fake::text("third done"),
+        ],
+        |req| {
+            // the only tool-less, non-schema call here is the summarizer
+            assert!(req.get("output_config").is_none());
+            Ok(fake::text("SUMMARY-XYZ: user ran echo one"))
+        },
+    ));
+    let mut h = build(c.clone(), |cfg| {
+        cfg.context_tokens = 5; // the fake usage reports 10 prompt tokens
+        cfg.compact_keep_turns = 1;
+    });
+    let mut src = ScriptedSource::new(&[]);
+    h.agent.user_turn("turn one", &mut src);
+    h.agent.user_turn("turn two", &mut src);
+    assert!(
+        !h.out.text().contains("compaction"),
+        "one turn is kept as is"
+    );
+    h.agent.user_turn("turn three", &mut src);
+    assert!(h.out.text().contains("auto compaction"), "{}", h.out.text());
+    let reqs = main_requests(&c);
+    // turn three's request: the summary folded into turn two, then the rest
+    let msgs = reqs[3]["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 3, "{msgs:?}");
+    assert_eq!(msgs[2]["content"], "turn three");
+    let first = msgs[0]["content"].as_array().unwrap();
+    assert!(first[0]["text"].as_str().unwrap().contains("SUMMARY-XYZ"));
+    assert_eq!(first[1]["text"], "turn two");
+    // the summarizer saw the old turn, including the tool call
+    let sub: Vec<_> = c
+        .requests()
+        .into_iter()
+        .filter(|r| r.get("tools").is_none())
+        .collect();
+    let seen = sub[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        seen.contains("USER: turn one") && seen.contains("echo one"),
+        "{seen}"
+    );
+    // the recorded api_request after compaction is marked as a reset
+    let t =
+        feedback_tool::record::transcript::TranscriptView::load(&h.rec.transcript_path().unwrap())
+            .unwrap();
+    assert_eq!(t.of_type("compaction").count(), 1);
+    assert!(t.of_type("api_request").any(|r| r["reset"] == true));
+    // rebuilding the history from the transcript matches what was sent
+    let rebuilt = t.messages("main", i64::MAX);
+    assert_eq!(
+        rebuilt.first().unwrap()["content"][0]["text"],
+        first[0]["text"]
+    );
+}
+
+#[test]
+fn compact_command_with_nothing_to_compact_says_so() {
+    let c = scripted(vec![fake::text("hi")]);
+    let mut h = build(c, |_| {});
+    let mut src = ScriptedSource::new(&[]);
+    h.agent.handle_line("hello", &mut src);
+    h.agent.handle_line("/compact", &mut src);
+    assert!(h.out.text().contains("nothing to compact yet"));
+}

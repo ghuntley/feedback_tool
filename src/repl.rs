@@ -115,6 +115,7 @@ impl LineSource for ScriptedSource {
 
 pub const HELP: &str = "commands:
   /bad [reason]   report a bad result (runs a short interview)
+  /compact        summarize older turns to free context (also automatic)
   /help           this help
   /skip           (during an interview) skip a question
   /abort          (during an interview) stop the interview

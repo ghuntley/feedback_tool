@@ -21,6 +21,7 @@ pub const FILES: &[(&str, &str)] = &[
         include_str!("../prompts/feedback_prefill.md"),
     ),
     ("grader.md", include_str!("../prompts/grader.md")),
+    ("compaction.md", include_str!("../prompts/compaction.md")),
     ("analyst.md", include_str!("../prompts/analyst.md")),
     (
         "frustration_patterns.txt",

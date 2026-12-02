@@ -712,3 +712,60 @@ fn stream_accumulator_rebuilds_the_message(tc: TestCase) {
     let r = read_sse(sse[..at].as_bytes(), |d| acc.feed(d, &mut |_| {}));
     assert!(r.is_err() || acc.finish().is_err());
 }
+
+/// Random conversations: cutting at any `cut_point` keeps every retained
+/// `tool_use` paired with its `tool_result`, starts on a user message, and
+/// carries the summary.
+#[hegel::test]
+fn compaction_keeps_tool_pairs_and_starts_on_a_user_turn(tc: TestCase) {
+    use feedback_tool::compact::{apply, cut_point, turn_starts};
+    let turns: usize = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
+    let mut msgs: Vec<Value> = vec![];
+    let mut id = 0;
+    for t in 0..turns {
+        msgs.push(json!({"role": "user", "content": format!("line {t}")}));
+        for _ in 0..tc.draw(gs::integers::<usize>().min_value(0).max_value(3)) {
+            id += 1;
+            msgs.push(json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t", "signature": "s"},
+                {"type": "tool_use", "id": format!("u{id}"), "name": "bash_tool", "input": {}}]}));
+            msgs.push(json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": format!("u{id}"), "content": "r"}]}));
+        }
+        msgs.push(json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]}));
+    }
+    assert_eq!(turn_starts(&msgs).len(), turns);
+    let keep: usize = tc.draw(gs::integers::<usize>().min_value(0).max_value(9));
+    match cut_point(&msgs, keep) {
+        None => assert!(turns <= keep.max(1)),
+        Some(cut) => {
+            let out = apply(&msgs, cut, "SUM");
+            assert_eq!(out.len(), msgs.len() - cut);
+            assert_eq!(out[0]["role"], "user");
+            assert!(
+                out[0]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("SUM")
+            );
+            assert_eq!(turn_starts(&out).len(), turns.min(keep.max(1)));
+            let uses: Vec<String> = out
+                .iter()
+                .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+                .filter(|b| b["type"] == "tool_use")
+                .map(|b| b["id"].as_str().unwrap().to_string())
+                .collect();
+            let results: Vec<String> = out
+                .iter()
+                .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+                .filter(|b| b["type"] == "tool_result")
+                .map(|b| b["tool_use_id"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(uses, results);
+            assert!(
+                !out.iter()
+                    .any(|m| m["content"].to_string().contains("\"thinking\""))
+            );
+        }
+    }
+}
