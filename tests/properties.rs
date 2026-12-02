@@ -707,9 +707,8 @@ fn stream_accumulator_rebuilds_the_message(tc: TestCase) {
     // cutting the stream anywhere before message_stop is never accepted
     let cut = sse.rfind("event: message_stop").unwrap();
     let at: usize = tc.draw(gs::integers::<usize>().min_value(0).max_value(cut));
-    let at = (0..=at).rev().find(|i| sse.is_char_boundary(*i)).unwrap();
     let mut acc = StreamAccumulator::new();
-    let r = read_sse(sse[..at].as_bytes(), |d| acc.feed(d, &mut |_| {}));
+    let r = read_sse(&sse.as_bytes()[..at], |d| acc.feed(d, &mut |_| {}));
     assert!(r.is_err() || acc.finish().is_err());
 }
 
