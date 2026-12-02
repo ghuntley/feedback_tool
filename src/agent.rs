@@ -41,6 +41,7 @@ struct CallInfo {
     stdout: String,
     stderr: String,
     fingerprint: Option<String>,
+    streak: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -122,6 +123,8 @@ pub struct Agent {
     all_calls: Vec<i64>,
     streak_calls: Vec<i64>,
     reported_streaks: HashSet<u64>,
+    /// streak id -> the feedback row that first reported it (dedupe across resets)
+    streak_reports: HashMap<u64, String>,
     pending_interview: Option<(String, FeedbackContext)>,
     pending_frustration: Option<String>,
     turn_info: Option<TurnInfo>,
@@ -214,6 +217,7 @@ impl Agent {
             all_calls: vec![],
             streak_calls: vec![],
             reported_streaks: HashSet::new(),
+            streak_reports: HashMap::new(),
             pending_interview: None,
             pending_frustration: None,
             turn_info: None,
@@ -237,7 +241,8 @@ impl Agent {
     }
 
     /// Seed history (replay).
-    pub fn seed(&mut self, messages: Vec<Value>) {
+    pub fn seed(&mut self, mut messages: Vec<Value>) {
+        crate::record::transcript::strip_thinking(&mut messages);
         self.messages = messages;
         self.sent_main = 0;
     }
@@ -623,6 +628,7 @@ impl Agent {
                 stdout: res.stdout.clone(),
                 stderr: res.stderr.clone(),
                 fingerprint: fp_id,
+                streak: step.streak_id,
             },
         );
         self.calls_by_tool_use
@@ -646,6 +652,11 @@ impl Agent {
                 t.failing = self.streak_calls.clone();
                 let (fid, ctx) = self.capture(t);
                 self.streak.set_reported_by(&fid);
+                if let Some(sid) = step.streak_id {
+                    self.streak_reports
+                        .entry(sid)
+                        .or_insert_with(|| fid.clone());
+                }
                 self.say(&format!("[feedback] backstop recorded {fid}"));
                 self.spawn_diagnosis(ctx);
             }
@@ -727,6 +738,7 @@ impl Agent {
             self.streak.user_report(&fid);
             if let Some(s) = self.streak.current_streak_id() {
                 self.reported_streaks.insert(s);
+                self.streak_reports.entry(s).or_insert_with(|| fid.clone());
             }
             self.pending_frustration = None;
             self.pending_interview = Some((fid.clone(), ctx));
@@ -734,10 +746,30 @@ impl Agent {
                 "Feedback recorded (id {fid}). A short interview will run after this turn."
             );
         }
-        // bash self-report: one automatic row per streak
+        // bash self-report: one automatic row per streak. The model may report
+        // after a later success reset the live streak, so also dedupe on the
+        // streak ids of the calls it cites.
         let fid_new = crate::util::new_id("fb");
+        if let Some(existing) = failing
+            .iter()
+            .filter_map(|c| self.call_info.get(c).and_then(|i| i.streak))
+            .find_map(|sid| self.streak_reports.get(&sid).cloned())
+        {
+            return format!("already recorded for this streak (id {existing})");
+        }
         if let Err(existing) = self.streak.model_report(&fid_new) {
             return format!("already recorded for this streak (id {existing})");
+        }
+        if let Some(sid) = self.streak.current_streak_id() {
+            self.streak_reports.insert(sid, fid_new.clone());
+        }
+        for sid in failing
+            .iter()
+            .filter_map(|c| self.call_info.get(c).and_then(|i| i.streak))
+        {
+            self.streak_reports
+                .entry(sid)
+                .or_insert_with(|| fid_new.clone());
         }
         if let Some(s) = self.streak.current_streak_id() {
             self.reported_streaks.insert(s);
@@ -972,6 +1004,7 @@ impl Agent {
             self.streak.user_report(&fid);
             if let Some(s) = self.streak.current_streak_id() {
                 self.reported_streaks.insert(s);
+                self.streak_reports.entry(s).or_insert_with(|| fid.clone());
             }
             self.run_interview(&fid, ctx, src);
         }
@@ -1008,6 +1041,7 @@ impl Agent {
         self.streak.user_report(&fid);
         if let Some(s) = self.streak.current_streak_id() {
             self.reported_streaks.insert(s);
+            self.streak_reports.entry(s).or_insert_with(|| fid.clone());
         }
         self.run_interview(&fid, ctx, src);
     }

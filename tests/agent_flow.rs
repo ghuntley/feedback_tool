@@ -453,3 +453,30 @@ fn migrations_upgrade_from_version_one() {
         )
         .unwrap_or(None);
 }
+
+#[test]
+fn model_report_after_streak_reset_is_still_deduped() {
+    // Live finding: backstop fired on exit 127, the model investigated with a
+    // command that succeeded (resetting the live streak), then reported the
+    // earlier failure. That must not create a second row.
+    let c = scripted(vec![
+        fake::bash("t1", "no-such-command-xyz"),
+        fake::bash("t2", "echo investigating"),
+        feedback_call("t3", "no-such-command-xyz is not installed", &["t1"]),
+        fake::text("Not installed."),
+    ]);
+    let mut h = build(c.clone(), |_| {});
+    h.agent.user_turn("run it", &mut ScriptedSource::new(&[]));
+    let ev = h.events();
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0].1, "harness_backstop");
+    let reqs = main_requests(&c);
+    let fb = tool_results(&reqs[3])[0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        fb,
+        format!("already recorded for this streak (id {})", ev[0].0)
+    );
+}

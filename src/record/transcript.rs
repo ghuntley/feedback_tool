@@ -147,8 +147,57 @@ impl TranscriptView {
     }
 }
 
+/// Drop `thinking` / `redacted_thinking` blocks from assistant messages.
+///
+/// Their signatures are bound to the conversation (system prompt and prior
+/// turns) they were produced in, so replaying them under a different prompt is
+/// rejected with HTTP 400. Replay therefore seeds history without them, for
+/// every arm. A message left with no blocks gets a placeholder text block so
+/// roles still alternate.
+pub fn strip_thinking(messages: &mut [Value]) {
+    for m in messages.iter_mut() {
+        let Some(blocks) = m.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let before = blocks.len();
+        blocks.retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
+        if blocks.is_empty() && before > 0 {
+            blocks.push(json!({"type": "text", "text": "(no visible content)"}));
+        }
+    }
+}
+
 /// Compute deltas: given the full message list and how many were already
 /// recorded, return the new ones.
 pub fn delta(messages: &[Value], already: usize) -> Vec<Value> {
     messages[already.min(messages.len())..].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_thinking_removes_only_thinking_blocks() {
+        let mut m = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "x", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "d"},
+                {"type": "text", "text": "answer"},
+                {"type": "tool_use", "id": "t", "name": "bash_tool", "input": {}}
+            ]}),
+            json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "only", "signature": "s"}]}),
+        ];
+        strip_thinking(&mut m);
+        assert_eq!(m[0]["content"], "hi");
+        let kinds: Vec<_> = m[1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].clone())
+            .collect();
+        assert_eq!(kinds, vec![json!("text"), json!("tool_use")]);
+        assert_eq!(m[2]["content"][0]["text"], "(no visible content)");
+    }
 }
