@@ -19,6 +19,7 @@ pub mod record;
 pub mod redact;
 pub mod repl;
 pub mod replay;
+pub mod snapshot;
 pub mod subagent;
 pub mod tools;
 pub mod usage;

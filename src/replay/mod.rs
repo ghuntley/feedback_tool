@@ -274,7 +274,11 @@ pub fn run_replay(
                     break 'cases;
                 }
                 let work = sandbox::new_workdir()?;
-                let (fixture, start) = sandbox::fixture(work.path(), &c.cwd);
+                let (fixture, start) = sandbox::fixture(
+                    work.path(),
+                    &c.cwd,
+                    &cfg.data_dir.join("snapshots").join(&c.feedback_id),
+                );
                 let res = run_arm(ArmSpec {
                     cfg,
                     prompts,

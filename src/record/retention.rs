@@ -53,6 +53,36 @@ pub fn select_purge(
         .collect()
 }
 
+/// Delete snapshot directories whose event is gone or whose session
+/// transcript has been purged (snapshots follow transcript retention).
+pub fn gc_snapshots(db: &super::db::Db, data_dir: &std::path::Path) -> rusqlite::Result<usize> {
+    let dir = data_dir.join("snapshots");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Ok(0);
+    };
+    let mut st = db.conn.prepare(
+        "SELECT e.feedback_id FROM events e JOIN sessions s USING (session_id)
+         WHERE s.transcript_purged_at IS NULL",
+    )?;
+    let keep: std::collections::HashSet<String> =
+        st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let mut removed = 0;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        // half-written captures are hidden `.snap-*` dirs; leave fresh ones alone
+        let stale_tmp = name.starts_with(".snap-")
+            && e.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 3600));
+        if (!name.starts_with('.') && !keep.contains(&name) || stale_tmp)
+            && std::fs::remove_dir_all(e.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Apply retention against the database; deletes JSONL files and sets
 /// `transcript_purged_at`. Returns purged session ids.
 pub fn gc(

@@ -943,6 +943,7 @@ impl Agent {
             ..Default::default()
         };
         let ev = self.rec.insert_event(ev);
+        self.snapshot_cwd(&fid);
         let failing_ok: Vec<i64> = failing.iter().copied().filter(|c| *c > 0).collect();
         let preceding_ok: Vec<i64> = preceding.iter().copied().filter(|c| *c > 0).collect();
         self.rec.link(&fid, &failing_ok, "failing");
@@ -1001,6 +1002,28 @@ impl Agent {
             interview: None,
         };
         (fid, ctx)
+    }
+
+    /// Copy the cwd's text files for later replay (chat sessions only).
+    fn snapshot_cwd(&mut self, fid: &str) {
+        if self.mode != Mode::Chat || !self.cfg.snapshot {
+            return;
+        }
+        let dest = self.rec.data_dir.join("snapshots").join(fid);
+        let cwd = std::path::PathBuf::from(self.bash.cwd());
+        let rec = match crate::snapshot::capture(
+            &cwd,
+            &dest,
+            &self.rec.redactor,
+            &crate::snapshot::LIMITS,
+        ) {
+            Ok(r) => {
+                json!({"files": r.files, "bytes": r.bytes, "skipped": r.skipped, "refused": r.refused})
+            }
+            Err(e) => json!({"error": e.to_string()}),
+        };
+        self.rec
+            .record(json!({"type": "snapshot", "feedback_id": fid, "result": rec}));
     }
 
     fn spawn_diagnosis(&mut self, ctx: FeedbackContext) {

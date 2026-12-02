@@ -567,3 +567,62 @@ fn compact_command_with_nothing_to_compact_says_so() {
     h.agent.handle_line("/compact", &mut src);
     assert!(h.out.text().contains("nothing to compact yet"));
 }
+
+#[test]
+fn recorded_event_snapshots_the_cwd_without_secrets_and_gc_follows_retention() {
+    let c = scripted(vec![
+        fake::bash("t1", "no-such-command-xyz"),
+        fake::text("Hmm."),
+    ]);
+    let mut h = build(c, |_| {});
+    std::fs::write(h.work.join("data.txt"), "one two three\n").unwrap();
+    std::fs::write(h.work.join(".env"), "TOKEN=abc").unwrap();
+    std::fs::write(h.work.join("note.txt"), format!("key {PLANTED_KEY} end")).unwrap();
+    h.agent.user_turn("run it", &mut ScriptedSource::new(&[]));
+    let ev = h.events();
+    assert_eq!(ev.len(), 1);
+    let snap = h.data().join("snapshots").join(&ev[0].0);
+    assert_eq!(
+        std::fs::read_to_string(snap.join("data.txt")).unwrap(),
+        "one two three\n"
+    );
+    assert!(!snap.join(".env").exists());
+    assert!(
+        !std::fs::read_to_string(snap.join("note.txt"))
+            .unwrap()
+            .contains(PLANTED_KEY)
+    );
+    // every persisted byte is still free of the planted secret
+    for (p, bytes) in persisted_bytes(&h.data()) {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(PLANTED_KEY),
+            "{} leaks the planted key",
+            p.display()
+        );
+    }
+    // a replay fixture built from it carries the files
+    let work = tempfile::tempdir().unwrap();
+    let (kind, start) = feedback_tool::replay::sandbox::fixture(work.path(), "/nonexistent", &snap);
+    assert_eq!(kind, "snapshot");
+    assert_eq!(
+        std::fs::read_to_string(start.join("data.txt")).unwrap(),
+        "one two three\n"
+    );
+    // snapshots follow transcript retention
+    assert_eq!(
+        feedback_tool::record::retention::gc_snapshots(&h.db(), &h.data()).unwrap(),
+        0
+    );
+    h.db()
+        .conn
+        .execute(
+            "UPDATE sessions SET transcript_purged_at = '2026-01-01T00:00:00.000Z'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        feedback_tool::record::retention::gc_snapshots(&h.db(), &h.data()).unwrap(),
+        1
+    );
+    assert!(!snap.exists());
+}

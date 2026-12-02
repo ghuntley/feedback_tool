@@ -387,7 +387,8 @@ fn main() -> anyhow::Result<()> {
             let db = open_db(&cfg)?;
             let purged =
                 record::retention::gc(&db, time::OffsetDateTime::now_utc(), &cfg.retention)?;
-            println!("purged {} transcript(s)", purged.len());
+            let snaps = record::retention::gc_snapshots(&db, &cfg.data_dir)?;
+            println!("purged {} transcript(s), {snaps} snapshot(s)", purged.len());
             Ok(())
         }
         Cmd::Replay {
@@ -516,6 +517,7 @@ fn chat(cfg: Config, echo: bool) -> anyhow::Result<()> {
         cfg.csv_autoexport.then(|| cfg.csv_path.clone()),
     )?);
     rec.with_db(|db| record::retention::gc(db, time::OffsetDateTime::now_utc(), &cfg.retention));
+    rec.with_db(|db| record::retention::gc_snapshots(db, &cfg.data_dir));
     let prompts = Prompts::load(cfg.prompts_dir.as_deref())?;
     let env_static = env::static_snapshot();
     let pitfalls = if cfg.pitfalls {

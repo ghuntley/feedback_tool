@@ -67,9 +67,21 @@ pub fn new_workdir() -> std::io::Result<tempfile::TempDir> {
     Ok(t)
 }
 
-/// Fixture: `git archive HEAD` of the repo containing `cwd`, else empty.
-/// Returns (fixture kind, start dir inside work).
-pub fn fixture(work: &Path, cwd: &str) -> (String, PathBuf) {
+/// Fixture for a replay: the recorded cwd snapshot if there is one, else
+/// `git archive HEAD` of the repo containing `cwd`, else empty. Returns
+/// (fixture kind, start dir inside work).
+pub fn fixture(work: &Path, cwd: &str, snapshot: &Path) -> (String, PathBuf) {
+    if snapshot.is_dir()
+        && let Ok(n) = crate::snapshot::restore(snapshot, work)
+        && n > 0
+    {
+        return ("snapshot".into(), work.to_path_buf());
+    }
+    archive_fixture(work, cwd)
+}
+
+/// `git archive HEAD` of the repo containing `cwd`, else empty.
+fn archive_fixture(work: &Path, cwd: &str) -> (String, PathBuf) {
     let top = Command::new("git")
         .args(["-C", cwd, "rev-parse", "--show-toplevel"])
         .stderr(Stdio::null())
