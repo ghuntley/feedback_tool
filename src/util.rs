@@ -4,13 +4,19 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-/// RFC 3339 UTC timestamp with millisecond precision.
+/// RFC 3339 UTC timestamp, always `YYYY-MM-DDTHH:MM:SS.mmmZ`. The fixed
+/// width matters: timestamps are compared and sorted as strings in SQLite,
+/// and the well-known RFC 3339 formatter drops trailing zeros (`...:00Z`
+/// would sort after `...:00.1Z`).
 pub fn now_rfc3339() -> String {
-    let now = OffsetDateTime::now_utc();
-    let now = now
-        .replace_nanosecond(now.millisecond() as u32 * 1_000_000)
-        .unwrap_or(now);
-    now.format(&Rfc3339).unwrap_or_default()
+    format_ts(OffsetDateTime::now_utc())
+}
+
+fn format_ts(t: OffsetDateTime) -> String {
+    const FMT: &[time::format_description::BorrowedFormatItem<'static>] = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    t.format(FMT).unwrap_or_default()
 }
 
 /// Parse an RFC 3339 timestamp; `None` when malformed.
@@ -58,6 +64,16 @@ pub fn tail(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timestamps_are_fixed_width_and_sort_as_strings() {
+        let base = parse_rfc3339("2026-12-02T08:00:00Z").unwrap();
+        let ms = |n: i64| format_ts(base + time::Duration::milliseconds(n));
+        assert_eq!(ms(0), "2026-12-02T08:00:00.000Z");
+        assert_eq!(ms(500), "2026-12-02T08:00:00.500Z");
+        assert!(ms(0) < ms(1) && ms(999) < ms(1000));
+        assert!(parse_rfc3339(&ms(45)).is_some());
+        assert_eq!(now_rfc3339().len(), 24);
+    }
     #[test]
     fn cap_marks_truncation() {
         let (s, t) = cap("héllo world", 3);
