@@ -30,7 +30,7 @@ Everything the agent does is recorded: raw session **transcripts** (JSONL), a st
 
 **Goals**
 
-- Standard REPL: type a prompt, agent loops over `tool_use` until `end_turn`. Slash commands (`/bad`, `/skip`, `/help`) are handled by the harness, not sent to the model.
+- Standard REPL: type a prompt, agent loops over `tool_use` until `end_turn`. Slash commands (`/bad`, `/compact`, `/skip`, `/help`) are handled by the harness, not sent to the model.
 - `bash_tool` with a persistent shell session, timeouts, bounded output, exit codes, separate stderr. Commands run autonomously by default.
 - `feedback_tool` that the *model* invokes on its own, driven by its description, including on user frustration. Harness backstops (bash failures, struggle patterns, a frustration heuristic) so the dataset does not depend only on model compliance.
 - `/bad [reason]` and a two-question interview (problem confirmation, desired outcome) for user-originated reports.
@@ -41,7 +41,7 @@ Everything the agent does is recorded: raw session **transcripts** (JSONL), a st
 
 **Non-goals (v1)**
 
-- No streaming (`stream: false`). Add later.
+- Streaming is for the interactive chat only. Subagent calls (diagnosis, prefill, grader, analyst, compaction) and replay/eval agents use plain requests.
 - No automatic application of prompt changes, and no model-written text injected into the system prompt without a human step.
 - No faithful reproduction of the user's machine in replay. Replay is a controlled approximation with stated limits ([section 7.5](#75-limits-stated-plainly)).
 - No multi-user, no remote telemetry. All data is local.
@@ -251,7 +251,7 @@ sequenceDiagram
     S->>C: update event with diagnosis, regenerate CSV
 ```
 
-`/bad [reason]` is the same interview and diagnosis sequence, except the line is not sent to the main model, `trigger=user_bad`, and capture uses the current or most recent turn.
+`/bad [reason]` is the same interview and diagnosis sequence, except the line is not sent to the main model, `trigger=user_bad`, and capture uses the current or most recent turn. The reason is the user's own words, so it is stored as `frustration_quote` and the prefill and diagnosis see it as the user's quote (not as an agent report).
 
 ---
 
@@ -336,7 +336,7 @@ The `description` is the tool prompt. This is the text Geoffrey asked for, and t
 | Field | Source | Why |
 |---|---|---|
 | `summary`, `attempted_fixes`, `suspected_cause` | Model | Opinion/intent; only the model has it. Stored as claims (`agent_*` fields). Empty for backstop, `/bad` without a reason, and heuristic-only frustration. |
-| `/bad` reason, interview answers | User | Highest-quality labels. Stored in `agent_summary` (the `/bad` reason) and the `interviews` table. |
+| `/bad` reason, interview answers | User | Highest-quality labels. The `/bad` reason is stored as `frustration_quote`; interview answers go in the `interviews` table. |
 | `frustration_quote` | Harness | The verbatim user line that tripped the heuristic, or the user line of the turn in which the model called `feedback_tool` for frustration. |
 | `failed_tool_use_ids` | Model | Pointer. Harness resolves via `bash_calls[tool_use_id]`. Unknown ids are dropped and counted in the row. If none resolve, the harness uses the current failure streak (or the last 3 failed calls), or all bash calls from the most recent turn when the trigger is `user_bad` / `user_frustration` and there was no failure. |
 | Command text, exit code, duration, timed-out flag, stdout, stderr | Harness (`BashRecord`) | Exact. Truncated per [section 5.2](#52-sqlite). |
@@ -431,7 +431,7 @@ User message to the diagnosis subagent (built by `subagent.rs`; all untrusted te
 <trigger>model | harness_backstop (…) | harness_struggle (kind=retry_loop|no_progress|undo_edit) | user_bad | user_frustration (source=model|harness_heuristic)</trigger>
 <data name="user_prompt">...</data>
 <data name="frustration_quote">verbatim user line, or empty</data>
-<data name="agent_report">summary / attempted_fixes / suspected_cause, /bad reason, or "none (harness backstop)"</data>
+<data name="agent_report">summary / attempted_fixes / suspected_cause, or "none" (harness backstop, or a `/bad` whose reason is in frustration_quote)</data>
 <data name="interview">problem_prefill, problem_user, desired_outcome, interview_status — or "no interview"</data>
 <data name="failing_commands">
   [{"tool_use_id","command","exit_code","timed_out","duration_ms","stdout_tail","stderr_tail"}, ... max 5]
@@ -650,7 +650,9 @@ One file per session. One JSON object per line, each with a monotonically increa
 
 ### 5.2 SQLite
 
-`rusqlite` with `bundled` (compiles SQLite from source; no system library). `journal_mode=WAL`, `busy_timeout=5000`, `foreign_keys=ON`. The `Recorder` holds the connection behind a `Mutex` (the process is otherwise synchronous: `reqwest::blocking` and `std::thread`, no tokio runtime in the binary). Readers in other processes (`analyze`, `export`, a second REPL) open their own connections. Schema changes are numbered SQL files in `migrations/`, applied at startup and tracked with `PRAGMA user_version`. `001_init.sql` creates the tables, including `sessions.recording_degraded` and `events.unresolved_ids`. `002_fingerprint_status_time.sql` adds `fingerprints.status_changed_at` so `analyze` can flag a fingerprint whose status changed after new occurrences (regression detection).
+`rusqlite` with `bundled` (compiles SQLite from source; no system library). `journal_mode=WAL`, `busy_timeout=30s`, `foreign_keys=ON`. The `Recorder` holds the connection behind a `Mutex` (the process is otherwise synchronous: `reqwest::blocking` and `std::thread`, no tokio runtime in the binary). Readers in other processes (`analyze`, `export`, a second REPL) open their own connections. Schema changes are numbered SQL files in `migrations/`, applied at startup and tracked with `PRAGMA user_version`. `001_init.sql` creates the tables, including `sessions.recording_degraded` and `events.unresolved_ids`. `002_fingerprint_status_time.sql` adds `fingerprints.status_changed_at` so `analyze` can flag a fingerprint whose status changed after new occurrences (regression detection). `003_usage.sql` adds the `usage` table (one row per API call: role, model, input / output / cache tokens, latency, status).
+
+**Several processes, one data dir.** Verified with real processes (`tests/multiprocess.rs`: six processes, fresh database, 30 events each; and live, three chat sessions at once). Three things make it safe: migrations run under `BEGIN IMMEDIATE` and re-read `user_version` inside the lock (two processes opening a fresh database used to both run `001`); opening retries `SQLITE_BUSY` while switching to WAL, because SQLite can report it without waiting for the busy timeout; and the CSV export takes an exclusive `flock` on `<csv>.lock` around snapshot + replace, so an older snapshot can never overwrite a newer one. The cost is that every diagnosis rewrites the whole CSV under that lock.
 
 ```mermaid
 erDiagram
@@ -844,6 +846,8 @@ The number the self-improvement loop drives down. Computed in SQL over `bash_cal
 
 Reported with counts and a Wilson 95% interval for the rates. No significance claims beyond that: sessions differ in task and environment, so a version comparison is only meaningful over enough sessions in comparable environments. `feedback_tool metrics` and `analyze --by-version` print this table (`analyze --no-llm` ranks groups without calling the analyst model); replay/eval ([section 7](#7-replay-and-eval)) give the controlled version.
 
+**Usage and spend.** Every API call the binary makes (main, diagnosis, prefill, grader, analyst, compaction, replay agents) goes through a metering wrapper that writes one `usage` row: role, model, input / output / cache-creation / cache-read tokens, latency, status. `feedback_tool usage [--since T] [--session ID]` rolls them up per model and role with an **estimated** cost at Anthropic's list prices (rate card of 2026-11-09: Opus 5.5 $4 / $20 per MTok; Haiku 5.5 $0.10 / $0.50, and $0.50 / $2.50 when a prompt exceeds 100k tokens; cache writes and reads priced separately). `metrics` and `analyze` print the same table. Unknown models show `?` and are left out of the total. It is a tally of what the API reported, not an invoice.
+
 ### 5.5 Redaction, permissions, retention
 
 **Redaction happens at write time.** The `Redactor` runs inside the recorder, on every string, before it reaches the JSONL file or the SQLite writer, so nothing unredacted is ever on disk. It also runs when building subagent payloads and interview text (secrets are not sent to the prefill or diagnosis call either). It cannot un-send what the main model already saw in a tool result.
@@ -1029,7 +1033,7 @@ bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
 - **Root read-only, one writable temp workdir** (`$WORK`, deleted after the run). Writes elsewhere fail with `Read-only file system`.
 - **No network by default** (`--unshare-net`). `--net` opts in for tasks that need it. `nix develop` and `cargo fetch` fail offline; cases that need them come back `inconclusive`.
 - **Minimal env:** `ANTHROPIC_API_KEY` and all other host variables are cleared. The harness (outside the sandbox) talks to the API; the shell inside never holds the key.
-- **Workdir fixture, in order:** (1) if the recorded `cwd` is in a git repo that still exists, `git archive HEAD | tar -x -C $WORK` (no side effects on the repo; tracked files at `HEAD` only). Recorded as `fixture=git_archive`. (2) Otherwise an empty directory, `fixture=empty`. Eval tasks use `fixture=task`, built by their own `setup.sh`.
+- **Workdir fixture, in order:** (0) the **working-dir snapshot** taken when the event was recorded (`<data dir>/snapshots/<feedback_id>/`, `fixture=snapshot`): the text files under the session's cwd, including uncommitted and untracked ones, with secrets redacted. Limits: 200 files, 2 MiB total, 256 KiB per file; no `.git`, `node_modules`, `target`, `.venv` and similar; no symlinks, binaries, or credential-named files (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `.netrc`, ...); nothing is captured when the cwd is `$HOME` or `/`. `FEEDBACK_TOOL_SNAPSHOT=0` turns it off. Snapshots are deleted with their session's transcript (`gc`). (1) Otherwise, if the recorded `cwd` is in a git repo that still exists, `git archive HEAD | tar -x -C $WORK` (no side effects on the repo; tracked files at `HEAD` only). Recorded as `fixture=git_archive`. (2) Otherwise an empty directory, `fixture=empty`. Eval tasks use `fixture=task`, built by their own `setup.sh`.
 - **No silent fallback.** If `bwrap` is missing or user namespaces are disabled, replay and eval refuse to run rather than execute unsandboxed. `bubblewrap` is added to `devenv.nix`.
 - Sandbox-caused failures (`Read-only file system`, network unreachable, missing paths under `$HOME`) set `sandbox_limited=1` on the run, and the grader is told. Such runs are reported separately and excluded from pass rates.
 - The normal chat `BashSession` and the replay one are the same code; only the `Launcher` differs (`bash` vs `bwrap … bash`). Replay sessions are recorded as `kind=replay` with their own transcripts, and are excluded from the failure-rate metric.
@@ -1050,7 +1054,7 @@ Per run, **mechanical metrics** (no model involved): bash calls, `is_error` call
 
 Replay is a **controlled approximation**, not production performance.
 
-- **The environment is not reproduced.** A `git archive` of `HEAD` loses uncommitted changes, untracked files, installed toolchains, env vars, running services, and time. Many recorded failures were environmental (`cargo` outside the devenv shell); replay in a different environment will not show them. Replay is informative for failures rooted in agent behaviour: quoting, flags, interactive hangs, misread output, retry strategy, ignoring a hint in the tool description. It says little about "the machine was set up differently".
+- **The environment is not reproduced.** The snapshot covers small text files only (not binaries, ignored build output, or anything over the limits). Without one, a `git archive` of `HEAD` loses uncommitted changes, untracked files, installed toolchains, env vars, running services, and time. Many recorded failures were environmental (`cargo` outside the devenv shell); replay in a different environment will not show them. Replay is informative for failures rooted in agent behaviour: quoting, flags, interactive hangs, misread output, retry strategy, ignoring a hint in the tool description. It says little about "the machine was set up differently".
 - **Read-only root and no network** make some legitimate actions fail (`inconclusive`, not `not_met`).
 - **Single turn.** Multi-turn corrections are not simulated.
 - **Seeded history is stale.** The candidate sees assistant turns written under the old prompt. `thinking` / `redacted_thinking` blocks are stripped from seeded history in every arm, because their signatures are bound to the original conversation and the API returns HTTP 400 when they are replayed under a different system prompt.
@@ -1142,9 +1146,10 @@ src/
   repl.rs            # LineSource: rustyline, stdin (--echo), ScriptedSource
   agent.rs           # loop, stop_reason switch, step cap, session state, pending interview
   api/
-    mod.rs           # trait MessagesClient { fn create(&self, req) -> Result<ApiResponse, ApiError> }
+    mod.rs           # trait MessagesClient { create, call(role, req), stream(role, req, on_text) }
                      # ScriptedClient + fake response builders (tests, replay stubs)
-    http.rs          # reqwest::blocking: headers, retry/backoff, base URL override
+    http.rs          # reqwest::blocking: headers, retry/backoff, base URL override, SSE streaming
+    stream.rs        # SSE reader + accumulator (text, tool_use partial_json, thinking), encode_sse for tests
   tools/
     mod.rs           # registry: tool defs JSON (strict: true) + dispatch by name
     bash.rs          # BashSession, Launcher (bash | bwrap), truncation, process-group kill
@@ -1161,7 +1166,10 @@ src/
   detect.rs          # streak/backstop state machine, struggle detectors, frustration heuristic
   subagent.rs        # prefill + diagnosis request builders, schemas, parse
   interview.rs       # two questions, skip/abort, status
-  export.rs          # 52-column CSV, formula guard/unguard, atomic replace
+  export.rs          # 52-column CSV, formula guard/unguard, atomic replace under flock
+  usage.rs           # Metered client (one `usage` row per API call), roll-up, list-price cost
+  compact.rs         # turn boundaries, summary rendering, applying a compaction
+  snapshot.rs        # redacted cwd snapshot for replay fixtures
   metrics.rs         # streak_rate etc. SQL, Wilson interval
   analyze.rs         # `analyze` (including --no-llm), fingerprint listing
   pitfalls.rs        # table access, env class, injection text (max 5, 600 chars)
@@ -1170,7 +1178,7 @@ src/
   eval.rs            # task loader, runner glue, --validate, baseline gate
 prompts/             # compiled in; FEEDBACK_TOOL_PROMPTS_DIR overrides at runtime
   system.md  bash_tool.md  feedback_tool.md
-  feedback_subagent.md  feedback_prefill.md  grader.md  analyst.md
+  feedback_subagent.md  feedback_prefill.md  grader.md  analyst.md  compaction.md
   frustration_patterns.txt
 evals/
   tasks/<name>/{task.toml,setup.sh,check.sh,solution.sh}   baseline.json
@@ -1213,6 +1221,9 @@ Flag, then env var, then default.
 | `FEEDBACK_TOOL_BASH_TIMEOUT_SECS` / `..._BASH_MAX_TIMEOUT_SECS` | `120` / `600` | |
 | `FEEDBACK_TOOL_MAX_STEPS` | `25` | Tool rounds per user line. |
 | `FEEDBACK_TOOL_FEEDBACK_SYNC` | off | Run the diagnosis subagent inline (interview stays sync either way). |
+| `FEEDBACK_TOOL_STREAM` / `--no-stream` | `1` | Stream the main conversation (SSE). Text appears as it is generated; tool calls are assembled from `partial_json` deltas. A stream cut off before `message_stop` is an error, never a partial reply. |
+| `FEEDBACK_TOOL_CONTEXT_TOKENS` / `..._COMPACT_KEEP_TURNS` | `700000` / `2` | Before a turn, if the last request's prompt (input + cache tokens) exceeded this, older turns are summarized by the subagent model and replaced (the last N turns stay verbatim). `/compact` does it on demand. Cuts only at user-turn boundaries, so tool_use / tool_result pairs stay intact; thinking blocks are dropped from the kept history. The summary and a `reset` marker are recorded in the transcript so replay can rebuild the history. |
+| `FEEDBACK_TOOL_SNAPSHOT` | `1` | Snapshot the cwd's text files with each recorded event, for replay. |
 | `FEEDBACK_TOOL_REPLAY_SANDBOX` | `bwrap` | Replay/eval sandbox backend. |
 
 ### 8.4 Error handling
@@ -1301,7 +1312,7 @@ Not verified against the docs and therefore design choices: retry/backoff policy
 8. **Custom `bash_tool`, not the built-in `bash_20250124`.** The built-in must be named `bash` and cannot carry a description, so it cannot carry the cross-reference to `feedback_tool`. The input shape mirrors it, so a built-in mode is a small later change, and the **eval suite is the way to compare them** before changing any default (milestone 6).
 9. **One row per event, with per-call detail normalised** (was "one row per event vs per command"). Both exist now: `events` (+ `event_bash_calls`) and `bash_calls`; the flat CSV is per event, `export --table bash_calls` is per command. No JSON arrays of commands.
 10. **Prompts are embedded at compile time, with a runtime override** (`FEEDBACK_TOOL_PROMPTS_DIR`). Embedding keeps default behaviour reproducible and `prompt_version` meaningful; the override is what replay and local experiments need, and every version's text is stored in `prompt_versions`.
-11. **Non-streaming in v1; `anthropic-version` pinned to the docs' `2026-10-21`, overridable.** Streaming adds SSE parsing and partial-`tool_use` handling that the first milestones do not need.
+11. **Chat is streamed; `anthropic-version` pinned to the docs' `2026-10-21`, overridable.** Streaming was added after the first milestones (SSE reader + accumulator, Hegel-tested against arbitrary chunking). Subagent and replay calls stay non-streaming.
 12. **Data location:** `${XDG_DATA_HOME:-~/.local/share}/feedback_tool/`, overridable. CSV is auto-exported there. There is no anonymised export (defaults below).
 13. **SQLite is primary; CSV is derived.** Reasons in [section 5](#5-data-and-storage). Regenerating the CSV atomically removes the file-locking code.
 14. **Recording and metric first.** Transcripts and `bash_calls` land in milestone 1, so a baseline `streak_rate` exists before any prompt is changed. The primary metric is **streaks per 100 bash calls**, not raw error rate, with a frustration-rate guardrail.
