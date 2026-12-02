@@ -626,3 +626,23 @@ fn recorded_event_snapshots_the_cwd_without_secrets_and_gc_follows_retention() {
     );
     assert!(!snap.exists());
 }
+
+#[test]
+fn model_report_without_ids_after_a_reset_is_still_deduped() {
+    // seen live: the model could not cite tool_use ids and sent an empty list
+    let c = scripted(vec![
+        fake::bash("t1", "no-such-command-xyz"),
+        fake::bash("t2", "echo recovered"),
+        feedback_call("t3", "the first command was not found", &[]),
+        fake::text("Done."),
+    ]);
+    let mut h = build(c.clone(), |_| {});
+    h.agent.user_turn("go", &mut ScriptedSource::new(&[]));
+    let reqs = main_requests(&c);
+    let fb = tool_results(&reqs[3])[0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(fb.starts_with("already recorded for this streak"), "{fb}");
+    assert_eq!(h.events().len(), 1);
+}

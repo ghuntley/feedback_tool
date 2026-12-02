@@ -832,8 +832,22 @@ impl Agent {
             );
         }
         // bash self-report: one automatic row per streak. The model may report
-        // after a later success reset the live streak, so also dedupe on the
-        // streak ids of the calls it cites.
+        // after a later success reset the live streak, and it often cannot
+        // cite ids at all, so name the failures first (the live streak, else
+        // the latest failed calls) and dedupe on their streak ids.
+        if failing.is_empty() {
+            failing = if !self.streak_calls.is_empty() {
+                self.streak_calls.clone()
+            } else {
+                let failed: Vec<i64> = self
+                    .all_calls
+                    .iter()
+                    .filter(|c| self.call_info.get(c).map(|i| i.is_error).unwrap_or(false))
+                    .copied()
+                    .collect();
+                failed[failed.len().saturating_sub(3)..].to_vec()
+            };
+        }
         let fid_new = crate::util::new_id("fb");
         if let Some(existing) = failing
             .iter()
@@ -858,19 +872,6 @@ impl Agent {
         }
         if let Some(s) = self.streak.current_streak_id() {
             self.reported_streaks.insert(s);
-        }
-        if failing.is_empty() {
-            failing = if !self.streak_calls.is_empty() {
-                self.streak_calls.clone()
-            } else {
-                let failed: Vec<i64> = self
-                    .all_calls
-                    .iter()
-                    .filter(|c| self.call_info.get(c).map(|i| i.is_error).unwrap_or(false))
-                    .copied()
-                    .collect();
-                failed[failed.len().saturating_sub(3)..].to_vec()
-            };
         }
         let mut t = Trigger::new("model");
         t.input = Some(inp);
