@@ -16,3 +16,17 @@ target/
 # Added by cargo
 
 /target
+
+# Hegel failure database
+.hegel/
+
+# feedback_tool data (never commit: may contain session content)
+*.db
+*.db-wal
+*.db-shm
+*.csv
+*.jsonl
+feedback/
+proposals/
+replays/
+.env
