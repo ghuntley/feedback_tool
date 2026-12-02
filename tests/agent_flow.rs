@@ -262,7 +262,7 @@ fn subagent_failure_records_api_error_and_fallback_prefill() {
 #[test]
 fn bad_command_runs_interview() {
     let c = scripted(vec![fake::text("Here is the answer: 41.")]);
-    let mut h = build(c, |_| {});
+    let mut h = build(c.clone(), |_| {});
     let mut src = ScriptedSource::new(&["the sum is wrong", "it should be 42"]);
     // nothing to report before the first turn
     h.agent.handle_line("/bad", &mut src);
@@ -283,7 +283,23 @@ fn bad_command_runs_interview() {
     assert_eq!(iv.problem_user.as_deref(), Some("the sum is wrong"));
     assert_eq!(iv.desired_outcome.as_deref(), Some("it should be 42"));
     let e = db.get_event(&ev[0].0).unwrap().unwrap();
-    assert_eq!(e.agent_summary.as_deref(), Some("off by one"));
+    assert_eq!(e.frustration_quote.as_deref(), Some("off by one"));
+    assert_eq!(e.agent_summary, None);
+    // the prefill (and diagnosis) see the reason as the user's quote
+    let quoted = "<data name=\"frustration_quote\">\noff by one\n</data>";
+    let sub: Vec<_> = c
+        .requests()
+        .into_iter()
+        .filter(|r| r.get("tools").is_none())
+        .collect();
+    assert!(!sub.is_empty());
+    assert!(
+        sub.iter().all(|r| r["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(quoted)),
+        "every subagent request carries the /bad reason as the quote"
+    );
     assert!(h.out.text().contains("I think the problem was:"));
 }
 

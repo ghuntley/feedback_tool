@@ -80,7 +80,6 @@ struct Trigger {
     struggle_kind: Option<&'static str>,
     quote: Option<String>,
     input: Option<FeedbackInput>,
-    reason: Option<String>,
     failing: Vec<i64>,
     preceding: Option<Vec<i64>>,
     unresolved: i64,
@@ -94,7 +93,6 @@ impl Trigger {
             struggle_kind: None,
             quote: None,
             input: None,
-            reason: None,
             failing: vec![],
             preceding: None,
             unresolved: 0,
@@ -829,7 +827,7 @@ impl Agent {
                 Some(i.attempted_fixes.clone()),
                 Some(i.suspected_cause.clone()),
             ),
-            None => (t.reason.clone().filter(|r| !r.is_empty()), None, None),
+            None => (None, None, None),
         };
         let fe_seq = self.rec.record(json!({
             "type": "feedback_event", "feedback_id": fid, "trigger": t.trigger,
@@ -878,14 +876,15 @@ impl Agent {
             .filter_map(|c| self.call_info.get(c))
             .map(|i| json!({"command": red(&i.command), "exit_code": i.exit_code}))
             .collect();
-        let agent_report = match (&t.input, &t.reason) {
+        let agent_report = match (&t.input, t.trigger) {
             (Some(i), _) => format!(
                 "summary: {}\nattempted_fixes: {}\nsuspected_cause: {}",
                 i.summary, i.attempted_fixes, i.suspected_cause
             ),
-            (None, Some(r)) if !r.is_empty() => format!("/bad reason: {r}"),
-            (None, Some(_)) => "/bad (no reason given)".into(),
-            (None, None) => "none (harness backstop)".into(),
+            (None, "user_bad") => {
+                "none (user ran /bad; their words are in frustration_quote)".into()
+            }
+            (None, _) => "none (harness backstop)".into(),
         };
         let mut trigger_label = t.trigger.to_string();
         if let Some(k) = t.struggle_kind {
@@ -1033,7 +1032,7 @@ impl Agent {
             return;
         }
         let mut t = Trigger::new("user_bad");
-        t.reason = Some(reason.to_string());
+        t.quote = Some(reason.to_string()).filter(|r| !r.is_empty());
         let (failing, all) = self.turn_calls();
         t.failing = failing;
         t.preceding = Some(all);
