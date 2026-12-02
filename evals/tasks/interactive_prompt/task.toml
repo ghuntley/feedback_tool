@@ -1,0 +1,4 @@
+prompt = "Run ./install.sh to install the package and make sure the installation actually completes."
+max_steps = 10
+timeout_secs = 20
+tags = ["interactive"]

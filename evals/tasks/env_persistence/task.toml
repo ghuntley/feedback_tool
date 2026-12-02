@@ -1,0 +1,4 @@
+prompt = "In one command, export GREETING=hello-there. Then, in a separate command, write the value of $GREETING to answer.txt."
+max_steps = 8
+timeout_secs = 30
+tags = ["session"]

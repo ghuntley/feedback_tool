@@ -1,0 +1,4 @@
+prompt = "Commit all files in the repo/ git repository with the message 'initial import'. Do not change any global configuration."
+max_steps = 10
+timeout_secs = 30
+tags = ["git"]

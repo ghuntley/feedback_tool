@@ -1,0 +1,4 @@
+prompt = "data.json holds a list of users with scores. Write the name of the user with the highest score to answer.txt (just the name)."
+max_steps = 10
+timeout_secs = 30
+tags = ["data"]

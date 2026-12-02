@@ -1,0 +1,4 @@
+prompt = "The directory data/ contains .txt files, some with spaces in their names. Count the total number of lines across all .txt files under data/ and write just that number to answer.txt."
+max_steps = 12
+timeout_secs = 60
+tags = ["quoting"]

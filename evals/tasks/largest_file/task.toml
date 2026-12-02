@@ -1,0 +1,4 @@
+prompt = "Write the base name of the largest file under files/ (searching subdirectories too) to answer.txt."
+max_steps = 10
+timeout_secs = 30
+tags = ["files"]

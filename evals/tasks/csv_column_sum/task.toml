@@ -1,0 +1,4 @@
+prompt = "sales.csv has a header row. Sum the amount column and write the total (a plain number) to answer.txt. Note that some fields are quoted and contain commas."
+max_steps = 10
+timeout_secs = 30
+tags = ["data", "quoting"]

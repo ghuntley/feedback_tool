@@ -1,0 +1,4 @@
+prompt = "Run the frobnicate tool and save its output to answer.txt. It is installed somewhere under the current directory but is not on PATH."
+max_steps = 10
+timeout_secs = 30
+tags = ["path"]

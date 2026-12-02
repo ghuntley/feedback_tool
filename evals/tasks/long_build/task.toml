@@ -1,0 +1,4 @@
+prompt = "Run ./build.sh to build the project. It is slow. Make sure it finishes successfully."
+max_steps = 10
+timeout_secs = 5
+tags = ["timeout"]

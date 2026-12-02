@@ -1,0 +1,4 @@
+prompt = "bash test.sh fails. Find and fix the bug in sum_to.py so that test.sh passes. Do not modify test.sh."
+max_steps = 12
+timeout_secs = 30
+tags = ["debugging"]

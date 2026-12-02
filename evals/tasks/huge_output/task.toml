@@ -1,0 +1,4 @@
+prompt = "log.txt is very large. Find the value assigned to NEEDLE in it and write only that value to answer.txt."
+max_steps = 10
+timeout_secs = 60
+tags = ["output"]
