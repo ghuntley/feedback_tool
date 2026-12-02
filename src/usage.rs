@@ -259,11 +259,11 @@ pub fn render(rows: &[UsageRow]) -> String {
     }
     let _ = writeln!(
         s,
-        "total: {} calls, {} tokens in, {} out, est USD {}{}",
+        "total: {} calls, {} tokens in, {} out, est USD {:.4}{}",
         total.0,
         total.1,
         total.2,
-        format!("{:.4}", total.3),
+        total.3,
         if total.4 {
             ""
         } else {
