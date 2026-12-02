@@ -1,0 +1,32 @@
+# Frustration lexemes and phrases, one per line, case-insensitive.
+# A single word matches on word boundaries; a phrase matches as a substring.
+ugh
+argh
+dang
+damn
+dammit
+ffs
+wtf
+bullshit
+shit
+fuck
+bloody hell
+this is wrong
+that's wrong
+that is wrong
+still broken
+still failing
+still doesn't
+still does not
+doesn't work
+does not work
+not what i
+you didn't
+you did not
+i already said
+i told you
+wrong again
+try again
+for the nth time
+come on
+seriously
