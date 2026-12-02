@@ -371,7 +371,25 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Snapshot the events and replace the CSV. An exclusive lock covers both
+/// steps: otherwise two processes can snapshot at t1 < t2 but replace the
+/// file in the opposite order, leaving the older snapshot (missing rows).
 pub fn write_events_csv_atomic(db: &Db, path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)?;
+    let _ = lock.set_permissions(std::fs::Permissions::from_mode(0o600));
+    // SAFETY: flock on a file descriptor we own; released when `lock` drops.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     write_atomic(path, &events_csv(db, None)?)?;
     Ok(())
 }

@@ -10,6 +10,24 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migrations/003_usage.sql"),
 ];
 
+/// Retry `f` while SQLite reports the database busy or locked (up to ~30 s).
+fn retry_busy<T>(mut f: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match f() {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(
+                    e.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
+}
+
 pub struct Db {
     pub conn: Connection,
 }
@@ -140,11 +158,14 @@ impl Db {
     }
 
     fn init(conn: Connection) -> rusqlite::Result<Db> {
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        // Switching to WAL and migrating contend with other processes opening
+        // the same file; SQLite can report BUSY at once, skipping the busy
+        // timeout, so retry those two steps.
+        retry_busy(|| conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)))?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         let db = Db { conn };
-        db.migrate()?;
+        retry_busy(|| db.migrate())?;
         Ok(db)
     }
 
@@ -152,16 +173,23 @@ impl Db {
         self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))
     }
 
+    /// Apply pending migrations. The write lock is taken before the version
+    /// is read, so processes opening a fresh database together cannot both
+    /// run the same migration.
     pub fn migrate(&self) -> rusqlite::Result<()> {
-        let mut v = self.user_version()? as usize;
-        while v < MIGRATIONS.len() {
-            let tx = self.conn.unchecked_transaction()?;
-            tx.execute_batch(MIGRATIONS[v])?;
-            tx.execute_batch(&format!("PRAGMA user_version = {}", v + 1))?;
-            tx.commit()?;
-            v += 1;
+        if self.user_version()? as usize >= MIGRATIONS.len() {
+            return Ok(());
         }
-        Ok(())
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let done: usize = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
+        for (v, m) in MIGRATIONS.iter().enumerate().skip(done) {
+            tx.execute_batch(m)?;
+            tx.execute_batch(&format!("PRAGMA user_version = {}", v + 1))?;
+        }
+        tx.commit()
     }
 
     pub fn upsert_prompt_version(
