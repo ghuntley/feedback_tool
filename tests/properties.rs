@@ -3,6 +3,7 @@
 use feedback_tool::detect::*;
 use feedback_tool::export::*;
 use feedback_tool::fingerprint::*;
+use feedback_tool::metrics::VersionMetrics;
 use feedback_tool::record::db::*;
 use feedback_tool::record::retention::*;
 use feedback_tool::record::transcript::*;
@@ -614,4 +615,46 @@ fn wilson_bounds(tc: TestCase) {
         (0.0..=p + 1e-12).contains(&lo) && p <= hi + 1e-12 && hi <= 1.0 + 1e-12,
         "{lo} {p} {hi}"
     );
+}
+
+#[hegel::test]
+fn metric_rate_bounds(tc: TestCase) {
+    let bash_calls: u64 = tc.draw(gs::integers::<u64>().min_value(0).max_value(100_000));
+    let streaks: u64 = tc.draw(gs::integers::<u64>().min_value(0).max_value(bash_calls));
+    let errors: u64 = tc.draw(gs::integers::<u64>().min_value(0).max_value(bash_calls));
+    let hard: u64 = tc.draw(gs::integers::<u64>().min_value(0).max_value(bash_calls));
+    let struggle: u64 = tc.draw(gs::integers::<u64>().min_value(0).max_value(10_000));
+    let frustration: u64 = tc.draw(gs::integers::<u64>().min_value(0).max_value(10_000));
+    let m = VersionMetrics {
+        sessions: tc.draw(gs::integers::<u64>().min_value(0).max_value(10_000)),
+        bash_calls,
+        streaks,
+        errors,
+        hard_failures: hard,
+        struggle_events: struggle,
+        frustration_events: frustration,
+        ..Default::default()
+    };
+    for (name, r) in [
+        ("streak", m.streak_rate()),
+        ("error", m.error_rate()),
+        ("hard", m.hard_failure_rate()),
+    ] {
+        assert!((0.0..=100.0).contains(&r), "{name}={r}");
+    }
+    assert!(m.struggle_rate() >= 0.0 && m.frustration_rate() >= 0.0);
+    if bash_calls == 0 {
+        assert_eq!(m.frustration_rate(), 0.0);
+        assert_eq!(m.struggle_rate(), 0.0);
+        assert_eq!(m.streak_rate(), 0.0);
+    } else {
+        assert!(
+            (m.frustration_rate() - 100.0 * frustration as f64 / bash_calls as f64).abs() < 1e-9
+        );
+        assert!((m.struggle_rate() - 100.0 * struggle as f64 / bash_calls as f64).abs() < 1e-9);
+        // not events-per-session (the old 2.00-for-3-calls bug)
+        if m.sessions > 0 && frustration != m.sessions && frustration != 0 {
+            assert!((m.frustration_rate() - frustration as f64 / m.sessions as f64).abs() > 1e-9);
+        }
+    }
 }

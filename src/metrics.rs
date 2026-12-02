@@ -54,10 +54,10 @@ impl VersionMetrics {
         per100(self.hard_failures, self.bash_calls)
     }
     pub fn struggle_rate(&self) -> f64 {
-        ratio(self.struggle_events, self.sessions)
+        per100(self.struggle_events, self.bash_calls)
     }
     pub fn frustration_rate(&self) -> f64 {
-        ratio(self.frustration_events, self.sessions)
+        per100(self.frustration_events, self.bash_calls)
     }
 }
 
@@ -68,10 +68,6 @@ fn per100(k: u64, n: u64) -> f64 {
         100.0 * k as f64 / n as f64
     }
 }
-fn ratio(k: u64, n: u64) -> f64 {
-    if n == 0 { 0.0 } else { k as f64 / n as f64 }
-}
-
 /// Metrics per prompt version over chat sessions (denied calls excluded).
 pub fn by_version(db: &Db) -> rusqlite::Result<Vec<VersionMetrics>> {
     let mut st = db.conn.prepare(
@@ -202,5 +198,34 @@ mod tests {
         assert_eq!(wilson(0, 0), (0.0, 1.0));
         let (lo, _) = wilson(0, 10);
         assert_eq!(lo, 0.0);
+    }
+
+    /// The 2.00-for-3-calls bug: frustration and struggle are per 100 bash
+    /// calls, like the other rates, not events-per-session (which can exceed 1).
+    #[test]
+    fn frustration_rate_is_per_100_bash_calls() {
+        let m = VersionMetrics {
+            sessions: 1,
+            bash_calls: 3,
+            streaks: 1,
+            errors: 1,
+            hard_failures: 1,
+            struggle_events: 0,
+            frustration_events: 2,
+            ..Default::default()
+        };
+        assert!((m.frustration_rate() - 200.0 / 3.0).abs() < 1e-12);
+        assert_eq!(m.struggle_rate(), 0.0);
+        assert_eq!(m.streak_rate(), 100.0 / 3.0);
+        assert_eq!(m.error_rate(), 100.0 / 3.0);
+        let empty = VersionMetrics {
+            sessions: 4,
+            frustration_events: 7,
+            struggle_events: 3,
+            bash_calls: 0,
+            ..Default::default()
+        };
+        assert_eq!(empty.frustration_rate(), 0.0);
+        assert_eq!(empty.struggle_rate(), 0.0);
     }
 }
