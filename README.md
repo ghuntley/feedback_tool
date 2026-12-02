@@ -7,7 +7,7 @@ An interactive chat CLI on the Anthropic Messages API with two tools:
 
 Everything the agent does is recorded: raw session **transcripts** (JSONL), a structured **SQLite** store (sessions, every bash call, feedback events, interviews, failure fingerprints), and a **CSV export**. That data drives a measured self-improvement loop: a failure-rate metric per prompt version, proposed prompt diffs, and **replay/eval** that checks a candidate prompt against recorded failures and a fixed task suite before it is merged.
 
-> **Status: design only.** No implementation yet. The repo is a `devenv` + Rust hello-world. Decisions from review and remaining open questions are in [section 12](#12-decisions-and-open-questions).
+> **Status: implemented.** The crate, CLI, tests and `evals/tasks` in this repo match the design below. `devenv test` is the offline gate (`cargo fmt --check`, `clippy -D warnings`, `cargo test`, `eval --validate`). Live Messages API calls need `ANTHROPIC_API_KEY` and a funded Anthropic account; they are not part of `devenv test`. Implementation choices that differ from earlier drafts (synchronous threads, a mutex around SQLite, no GitHub Actions workflow, and the resolved defaults from [section 12](#12-decisions-and-open-questions)) are written through this document.
 
 ## Contents
 
@@ -18,7 +18,7 @@ Everything the agent does is recorded: raw session **transcripts** (JSONL), a st
 5. [Data and storage](#5-data-and-storage)
 6. [Self-improvement loop](#6-self-improvement-loop)
 7. [Replay and eval](#7-replay-and-eval)
-8. [Rust implementation plan](#8-rust-implementation-plan)
+8. [Rust implementation](#8-rust-implementation)
 9. [Security](#9-security)
 10. [Milestones](#10-milestones)
 11. [API references used](#11-api-references-used)
@@ -56,7 +56,7 @@ Everything the agent does is recorded: raw session **transcripts** (JSONL), a st
 
 ```mermaid
 flowchart LR
-    U([User]) <--> REPL["REPL<br/>rustyline thread"]
+    U([User]) <--> REPL["REPL<br/>rustyline or stdin"]
     REPL -->|"user line"| LOOP["Agent loop<br/>agent.rs"]
     REPL -->|"/bad, frustration<br/>heuristic"| INT["Interview<br/>sync: Haiku prefill + 2 questions"]
     LOOP <-->|"POST /v1/messages<br/>tools = bash_tool, feedback_tool"| API[("Anthropic<br/>Messages API")]
@@ -76,9 +76,9 @@ flowchart LR
     DET --> REC
     INT -->|"answers"| REC
     SUB -->|"diagnosis"| REC
-    REC["Recorder<br/>Redactor, then write"] --> JL[("sessions/ID.jsonl<br/>0600, retention")]
+    REC["Recorder<br/>Redactor, then Mutex write"] --> JL[("sessions/ID.jsonl<br/>0600, retention")]
     REC --> DB[("feedback.db<br/>SQLite, primary store")]
-    DB -->|"export --csv"| CSV[("feedback.csv")]
+    DB -->|"autoexport after each<br/>diagnosis, and export --csv"| CSV[("feedback.csv")]
     DB --> AN["analyze"]
     JL --> AN
     DB --> RP["replay and eval<br/>section 7"]
@@ -373,7 +373,7 @@ There are two kinds of call on this path:
 2. **Capture (synchronous).** Insert the `events` row (`diagnosis_status=pending`) with a pointer `(session_id, turn range, seq range)`. Build an immutable `FeedbackContext` through `TranscriptView`: resolve ids to `bash_calls`, take the static and live environment, take the current or most recent user prompt, take the model's claims (if any), the `/bad` reason or frustration quote, run redaction, apply size caps. Snapshotting here matters because the main conversation keeps mutating.
 3. **Acknowledge** (model-initiated calls only). Return a `tool_result` immediately: `Feedback recorded (id fb_...). Continue with the user's task.` If an interview will follow, the text is `Feedback recorded (id fb_...). A short interview will run after this turn.` The interview does **not** run inside the tool-use loop (the API requires `tool_result` blocks in the next user message with no user interaction in between).
 4. **Interview** (user-originated triggers only, synchronous, [4.6](#46-interview)): Haiku prefill, then two REPL questions. Automatic triggers (`model`, `harness_backstop`, `harness_struggle`) skip this — rationale in 4.6.
-5. **Diagnose (async tokio task).** One Messages API call (below), with interview answers included when present. Task has a 60 s deadline.
+5. **Diagnose (background `std::thread`, or inline with `--feedback-sync`).** One Messages API call (below), with interview answers included when present. Task has a 60 s deadline.
 6. **Persist.** Update the `events` row with the diagnosis (or the failure status) and regenerate the CSV ([section 5.6](#56-csv-export)). Interview answers were written to `interviews` at answer time, so they are durable even if the diagnosis never finishes.
 
 **Decision: diagnosis is asynchronous by default** (`--feedback-sync` for tests and debugging). Rationale: the diagnosis does not help the main agent finish the current task, and a second model call adds seconds of latency exactly when the user is already waiting on a failure. Cost: the diagnosis lands when the task ends. REPL exit waits up to 20 s for pending tasks; on timeout or Ctrl-C the harness sets `diagnosis_status=aborted` on the already-inserted event. Nothing captured is lost to a slow subagent.
@@ -650,7 +650,7 @@ One file per session. One JSON object per line, each with a monotonically increa
 
 ### 5.2 SQLite
 
-`rusqlite` with `bundled` (compiles SQLite from source; no system library). `journal_mode=WAL`, `busy_timeout=5000`, `foreign_keys=ON`. One dedicated writer thread owns the connection and takes writes over an `mpsc` channel, so the async loop never blocks on disk; readers (`analyze`, `export`, a second REPL) open their own connections. Schema changes are numbered SQL files in `migrations/`, applied at startup and tracked with `PRAGMA user_version`.
+`rusqlite` with `bundled` (compiles SQLite from source; no system library). `journal_mode=WAL`, `busy_timeout=5000`, `foreign_keys=ON`. The `Recorder` holds the connection behind a `Mutex` (the process is otherwise synchronous: `reqwest::blocking` and `std::thread`, no tokio runtime in the binary). Readers in other processes (`analyze`, `export`, a second REPL) open their own connections. Schema changes are numbered SQL files in `migrations/`, applied at startup and tracked with `PRAGMA user_version`. `001_init.sql` creates the tables, including `sessions.recording_degraded` and `events.unresolved_ids`. `002_fingerprint_status_time.sql` adds `fingerprints.status_changed_at` so `analyze` can flag a fingerprint whose status changed after new occurrences (regression detection).
 
 ```mermaid
 erDiagram
@@ -685,6 +685,7 @@ erDiagram
         text env_json "static facts: uname, os-release, bash, tool versions, container, CI"
         text transcript_path
         text transcript_purged_at
+        integer recording_degraded "set when a JSONL or SQLite write fails"
     }
     BASH_CALLS {
         integer bash_call_id PK
@@ -694,7 +695,7 @@ erDiagram
         text tool_use_id
         text command_head
         text command "errors only, capped"
-        text outcome "ok, nonzero, timeout, output_limit, session_died, spawn_error, invalid_input, denied"
+        text outcome "ok, nonzero, timeout, output_limit, session_died, spawn_error, invalid_input, denied, interrupted"
         integer exit_code
         integer is_error
         integer duration_ms
@@ -715,6 +716,7 @@ erDiagram
         text first_seen
         text status "open, resolved, ignored"
         text note
+        text status_changed_at "set when status moves; used to detect regressions"
     }
     EVENTS {
         text feedback_id PK
@@ -741,6 +743,7 @@ erDiagram
         integer diag_latency_ms
         integer redactions
         integer truncated
+        integer unresolved_ids "failed_tool_use_ids the harness could not resolve"
     }
     EVENT_BASH_CALLS {
         text feedback_id FK
@@ -836,10 +839,10 @@ The number the self-improvement loop drives down. Computed in SQL over `bash_cal
 | `mean_streak_len` | mean failing calls per streak | Cost of each problem: how long the agent flails before recovering. |
 | `error_rate` | `is_error` calls per 100 bash calls | Noisy (expected non-zero exits count); sanity check. |
 | `hard_failure_rate` | calls with outcome other than `ok`/`nonzero`, or exit 126/127, per 100 calls | Low-noise subset. |
-| `struggle_rate` | `harness_struggle` events per session | Exit-0 struggles. |
-| **guardrail:** `frustration_rate` | `user_bad` + `user_frustration` events per session | Goodhart check: if `streak_rate` falls because the agent stopped trying things, users get unhappier. |
+| `struggle_rate` | `harness_struggle` events per 100 bash calls | Exit-0 struggles, on the same scale as `error_rate`. |
+| **guardrail:** `frustration_rate` | `user_bad` + `user_frustration` events per 100 bash calls | Goodhart check: if `streak_rate` falls because the agent stopped trying things, users get unhappier. Can exceed 100 if a session has more reports than bash calls (for example two `/bad`s and no commands). |
 
-Reported with counts and a Wilson 95% interval for the rates. No significance claims beyond that: sessions differ in task and environment, so a version comparison is only meaningful over enough sessions in comparable environments. `analyze --by-version` prints this table; replay/eval ([section 7](#7-replay-and-eval)) give the controlled version.
+Reported with counts and a Wilson 95% interval for the rates. No significance claims beyond that: sessions differ in task and environment, so a version comparison is only meaningful over enough sessions in comparable environments. `feedback_tool metrics` and `analyze --by-version` print this table (`analyze --no-llm` ranks groups without calling the analyst model); replay/eval ([section 7](#7-replay-and-eval)) give the controlled version.
 
 ### 5.5 Redaction, permissions, retention
 
@@ -899,9 +902,9 @@ diagnosis   diagnosis_category, root_cause_hypothesis, evidence, agent_claim_ass
 hygiene     redactions, truncated
 ```
 
-Format: UTF-8, header row, RFC 4180 (`,` separator, CRLF terminator, fields containing `,`, `"`, CR or LF double-quoted, `"` doubled, embedded newlines allowed in quoted fields), written with the `csv` crate (`Terminator::CRLF`, `QuoteStyle::Necessary`). **Formula guard:** text columns starting with `=`, `+`, `-`, `@`, TAB or CR get a leading `'` (commands routinely start with `-`); JSON columns are exempt; `analyze` strips the prefix. Each cell is capped well under Excel's 32,767-character limit.
+Format: UTF-8, header row, RFC 4180 (`,` separator, CRLF terminator, fields containing `,`, `"`, CR or LF double-quoted, `"` doubled, embedded newlines allowed in quoted fields), written with the `csv` crate (`Terminator::CRLF`, `QuoteStyle::Necessary`). **Formula guard:** text columns starting with `=`, `+`, `-`, `@`, TAB, CR, or `'` itself get a leading `'` (commands routinely start with `-`; including `'` makes the guard reversible via `unguard`). JSON columns are exempt; `analyze` and `export --csv` strip the prefix on read. Each cell is capped well under Excel's 32,767-character limit.
 
-**It just appears.** After each finalised event (debounced 2 s) and at exit, the harness regenerates `$FEEDBACK_TOOL_CSV` (default `<data dir>/feedback.csv`) from SQLite: write to a temp file in the same directory, `fsync`, `rename`. Every process derives it from the same database, so concurrent REPLs cannot corrupt it and no file locking is needed. Cost is O(rows), fine at the expected scale (hundreds to low thousands of events). `FEEDBACK_TOOL_CSV_AUTOEXPORT=0` turns this off.
+**It just appears.** After each finalised diagnosis and at session exit, the harness regenerates `$FEEDBACK_TOOL_CSV` (default `<data dir>/feedback.csv`) from SQLite: write to a temp file in the same directory, `fsync`, `rename`. Every process derives it from the same database, so concurrent REPLs cannot corrupt it and no file locking is needed. Cost is O(rows), fine at the expected scale (hundreds to low thousands of events). `FEEDBACK_TOOL_CSV_AUTOEXPORT=0` turns this off.
 
 ---
 
@@ -1072,10 +1075,10 @@ evals/baseline.json   # committed: per-task pass counts for the accepted prompt 
 
 Initial dozen (milestone 5), each targeting a failure class seen or expected: a script that breaks on filenames with spaces (quoting); a command that reads stdin and hangs unless given `-y` / `yes`; output over 30,000 characters that must be filtered; a build exceeding the default timeout that needs `timeout_secs`; `cd` persistence across calls; a binary missing from `PATH` that must be found by absolute path; a git commit failing on missing identity; a test failing for an off-by-one the agent must find without looping; and incidents promoted from real failures (`feedback_tool replay --export-case <feedback_id>` writes a draft task dir with the prompt and desired outcome as comments; a human writes `setup.sh` and `check.sh`).
 
-**Two layers in CI, because live evals cost money and are nondeterministic:**
+**Two layers, because live evals cost money and are nondeterministic:**
 
-1. **Offline, in `devenv test` (every push):** unit tests with a scripted API, plus `feedback_tool eval --validate`, which runs each task's `setup.sh`, then `solution.sh`, then `check.sh`, with no API key. It proves the tasks themselves are sound and deterministic. Runs under `bwrap` when user namespaces are available, otherwise skipped with a loud notice (some CI runners disable them).
-2. **Live, per prompt version:** `scripts/eval-live.sh` runs `feedback_tool eval` with `k=3` and a token budget. Run it locally, and from a workflow on push to `main` when `prompts/**` or agent code changes, using an `ANTHROPIC_API_KEY` repository secret. Never on pull requests or forks (this repo does not use PRs, and secrets must not reach untrusted code).
+1. **Offline, in `devenv test`:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (unit, Hegel property, bash executor, scripted agent flows, wiremock HTTP), then `feedback_tool eval --validate`. `--validate` canonicalizes the tasks root, and for each task runs `check.sh` *before* `solution.sh` (it must fail), then `setup.sh`, `solution.sh`, `check.sh` (it must pass), with no API key. A task's `timeout_secs` is used as the bash default timeout during validation and live eval. Runs under `bwrap` (listed in `devenv.nix` `packages`); if user namespaces are unavailable the validate step is skipped with a loud notice.
+2. **Live, local only:** `scripts/eval-live.sh` runs `feedback_tool eval` with `k=3` and a token budget (`EVAL_REPS`, `EVAL_BUDGET_TOKENS`). It requires `ANTHROPIC_API_KEY` in the environment. There is **no GitHub Actions workflow** and no repository secret for this: live evals are not run in CI.
 
 **Regression gate:** suite pass rate (non-flaky tasks, all reps) must be at least `baseline.json`'s rate minus a tolerance of one task's worth (`1/N`). Tasks that flip within a single version are tagged `flaky = true` and excluded from the gate but still reported. `baseline.json` is updated by an explicit commit after a human accepts a new version.
 
@@ -1083,28 +1086,28 @@ Initial dozen (milestone 5), each targeting a failure class seen or expected: a 
 
 ---
 
-## 8. Rust implementation plan
+## 8. Rust implementation
 
 ### 8.1 Crates
 
-Versions are current on crates.io as of 2026-12-02 (`cargo search`); pin via `Cargo.lock`.
+Versions as pinned in `Cargo.lock`. The binary is synchronous: no tokio runtime, no `tracing`.
 
 | Need | Crate | Notes |
 |---|---|---|
-| Async runtime, process, timers, signals | `tokio` 1.x (`rt-multi-thread`, `macros`, `process`, `io-util`, `time`, `signal`, `sync`, `fs`) | |
-| HTTP | `reqwest` 0.13 (`json`; default TLS is `rustls`) | Hand-rolled client over `reqwest`; the fetched docs reference no first-party Anthropic Rust SDK, and the surface needed is one endpoint. |
+| HTTP | `reqwest` 0.13 (`blocking`, `json`, `rustls`; default features off) | Hand-rolled client over `reqwest::blocking`. One endpoint. Retries and backoff run on the calling thread. |
 | JSON / JSONL | `serde`, `serde_json` | Content blocks kept as `serde_json::Value` when echoing back. Typed views only for what the loop reads. |
-| Store | `rusqlite` 0.43 (`bundled`) | Compiles SQLite from source; WAL; one writer thread (plain `std::sync::mpsc`), no async SQLite wrapper. |
-| REPL | `rustyline` 19 | Blocking; run on a dedicated thread, lines over an `mpsc` channel. Interview questions use the same line source so history and `/skip` work. |
+| Store | `rusqlite` 0.43 (`bundled`) | Compiles SQLite from source; WAL; the `Recorder` wraps the connection in a `Mutex`. |
+| REPL | `rustyline` 19 | Used on the main thread when stdin is a TTY. Piped input uses `StdinSource`; `--echo` reprints each line, and a line that is exactly `^C` is treated as an interrupt so scripted sessions can exercise `/abort`. Interview questions use the same `LineSource`. |
+| Signals | `ctrlc` 3 | Sets the bash session's interrupt flag (timeout/output-limit path also kills the process group). |
+| Process group | `libc` | `killpg` / `umask`. No `rustix`. |
 | CSV | `csv` 1.x | Export only: RFC 4180 writer, serde rows. |
-| CLI/config | `clap` 4 (`derive`, `env`) | Flags mirror env vars. Subcommands: `chat` (default), `analyze`, `export`, `replay`, `eval`, `fingerprints`, `pitfalls`, `gc`. |
-| Eval tasks | `toml` | `task.toml`. |
-| Errors | `anyhow` (bin), `thiserror` (library modules) | |
-| Logging | `tracing`, `tracing-subscriber` | To a file (`$XDG_STATE_HOME/feedback_tool/log`), never into the REPL's stdout. |
-| Misc | `uuid` (v7), `time` (RFC 3339), `regex`, `sha2`, `hex`, `directories`, `rustix` (killpg, getpgid), `tempfile` (replay workdirs) | Jaccard and Wilson interval are a few lines each; no crate. |
-| Dev | `wiremock` 0.6, `proptest` (redaction, CSV, fingerprints, heuristics), `assert_matches` | |
+| CLI/config | `clap` 4 (`derive`, `env`) | Flags mirror env vars. Subcommands: `chat` (default), `analyze` (`--by-version`, `--no-llm`), `metrics`, `export`, `replay`, `eval`, `fingerprints`, `pitfalls`, `gc`. Global flags: `--confirm`, `--no-backstop`, `--feedback-sync`, `--model`, `--echo`. |
+| Eval tasks / allowlist | `toml` | `task.toml`, and `<data dir>/allow.toml` (`prefixes = [...]`) for `--confirm`. |
+| Errors | `anyhow` (bin), `thiserror` (library modules) | Failures that must not kill the chat go to stderr. |
+| Misc | `uuid` (v7), `time` (RFC 3339), `regex`, `sha2`, `hex`, `tempfile` (bash control dir, replay workdirs) | Jaccard and Wilson interval are a few lines each; no crate. No `directories`: the data dir is built from `XDG_DATA_HOME` / `HOME`. |
+| Dev | `hegeltest` 0.54.3 (property tests; the crate is imported as `hegel`), `wiremock` 0.6, `tokio` (dev-only, to drive the wiremock server) | No `proptest`, no `assert_matches`. |
 
-No `fd-lock`: SQLite does the locking, and the CSV is regenerated atomically.
+No `fd-lock`: SQLite does the locking, and the CSV is regenerated atomically after each finalised diagnosis and at exit (no debounce).
 
 **TLS / native code / devenv:** `reqwest` 0.13's default TLS is `rustls` with `aws-lc-rs`, so no `openssl` or `pkg-config` is needed. `aws-lc-sys` and bundled SQLite both compile C, which the devenv Rust toolchain's stdenv provides; if the build asks for `cmake`, add it. Verify in milestone 1. Replay and eval need `bwrap` at runtime. If `native-tls` were chosen instead, `devenv.nix` would need `pkg-config` and `openssl`.
 
@@ -1133,49 +1136,52 @@ Library + binary so tests can drive the loop without a TTY.
 
 ```text
 src/
-  main.rs            # clap subcommands
+  main.rs            # clap subcommands; umask 077; ctrlc hook
   lib.rs
-  config.rs          # Config from clap/env
-  repl.rs            # rustyline thread, prompt, slash commands, interview prompts
+  config.rs          # Config from env (for_tests helper for the suite)
+  repl.rs            # LineSource: rustyline, stdin (--echo), ScriptedSource
   agent.rs           # loop, stop_reason switch, step cap, session state, pending interview
   api/
-    mod.rs           # trait MessagesClient { async fn create(&self, req) -> Result<Response, ApiError> }
-    http.rs          # reqwest impl: headers, retry/backoff, base URL override
-    types.rs         # Request/Response, usage, Value-preserving content
+    mod.rs           # trait MessagesClient { fn create(&self, req) -> Result<ApiResponse, ApiError> }
+                     # ScriptedClient + fake response builders (tests, replay stubs)
+    http.rs          # reqwest::blocking: headers, retry/backoff, base URL override
   tools/
-    mod.rs           # registry: tool defs JSON + dispatch by name
-    bash.rs          # BashSession, Launcher (bash | bwrap), BashRecord, truncation
-    feedback.rs      # handler: capture -> ack -> maybe interview -> spawn diagnosis
+    mod.rs           # registry: tool defs JSON (strict: true) + dispatch by name
+    bash.rs          # BashSession, Launcher (bash | bwrap), truncation, process-group kill
+    feedback.rs      # FeedbackInput parse, is_frustration_call
   record/
-    mod.rs           # Recorder: single entry point for all persistence
-    transcript.rs    # JSONL writer, record types, TranscriptView (reader)
-    db.rs            # connection, writer thread, queries
-    migrations/      # 001_init.sql, ...
+    mod.rs           # Recorder: Mutex<Db>, redaction, autoexport
+    transcript.rs    # JSONL writer (0600, fsync on tool_exec/feedback_event/session_end), TranscriptView
+    db.rs            # connection, migrations, row types, queries
+    migrations/      # 001_init.sql, 002_fingerprint_status_time.sql
     retention.rs     # gc, pins
   redact.rs          # Redactor (literals + patterns), used by Recorder and payload builders
-  env.rs             # EnvSnapshot (static) + live env, allowlist
+  env.rs             # static snapshot + live env, passthrough allowlist
   fingerprint.rs     # normalise, command_head, error_class, fingerprint_id
   detect.rs          # streak/backstop state machine, struggle detectors, frustration heuristic
   subagent.rs        # prefill + diagnosis request builders, schemas, parse
-  interview.rs       # prefill, two questions, skip/abort, status
-  export.rs          # CSV export, auto-export
+  interview.rs       # two questions, skip/abort, status
+  export.rs          # 52-column CSV, formula guard/unguard, atomic replace
   metrics.rs         # streak_rate etc. SQL, Wilson interval
-  analyze.rs         # `analyze`, `fingerprints`
-  pitfalls.rs        # table access, env class, injection text
+  analyze.rs         # `analyze` (including --no-llm), fingerprint listing
+  pitfalls.rs        # table access, env class, injection text (max 5, 600 chars)
   replay/
     mod.rs  case.rs  sandbox.rs  grade.rs  report.rs
   eval.rs            # task loader, runner glue, --validate, baseline gate
-prompts/
+prompts/             # compiled in; FEEDBACK_TOOL_PROMPTS_DIR overrides at runtime
   system.md  bash_tool.md  feedback_tool.md
-  feedback_subagent.md  feedback_prefill.md  grader.md
+  feedback_subagent.md  feedback_prefill.md  grader.md  analyst.md
   frustration_patterns.txt
 evals/
   tasks/<name>/{task.toml,setup.sh,check.sh,solution.sh}   baseline.json
 scripts/
-  eval-live.sh
+  eval-live.sh       # local only; never wired into GitHub Actions
 tests/
-  loop_wiremock.rs  bash_session.rs  record.rs  export.rs  fingerprint.rs
-  detect.rs  interview.rs  replay.rs  eval_validate.rs  redaction.rs
+  properties.rs      # Hegel properties for pure logic
+  bash_session.rs    # executor + bwrap confinement
+  agent_flow.rs      # scripted MessagesClient: tool loop, backstops, interview, redaction
+  http_wiremock.rs   # real HttpClient against wiremock
+  common/            # test harness (temp data dir, planted-secret scan)
 ```
 
 `Recorder` is the single write path, which is what makes "redaction at write time" enforceable: nothing else touches the JSONL file or the connection.
@@ -1192,6 +1198,7 @@ Flag, then env var, then default.
 | `FEEDBACK_TOOL_MODEL` | `claude-opus-5-5` | Main agent. |
 | `FEEDBACK_TOOL_SUBAGENT_MODEL` | `claude-haiku-5-5` | Prefill and diagnosis. |
 | `FEEDBACK_TOOL_GRADER_MODEL` | `claude-haiku-5-5` | Replay grader. |
+| `FEEDBACK_TOOL_ANALYST_MODEL` | `claude-opus-5-5` | `analyze` proposal call (`prompts/analyst.md`). `analyze --no-llm` skips it. |
 | `FEEDBACK_TOOL_MAX_TOKENS` | `8192` | Main agent `max_tokens`. |
 | `FEEDBACK_TOOL_DATA_DIR` | `${XDG_DATA_HOME:-~/.local/share}/feedback_tool` | `feedback.db`, `sessions/`, `feedback.csv`, `replays/`, `proposals/`. |
 | `FEEDBACK_TOOL_CSV` / `..._CSV_AUTOEXPORT` | `<data dir>/feedback.csv` / `1` | Auto-export target and switch. |
@@ -1217,20 +1224,16 @@ Flag, then env var, then default.
 
 ### 8.5 Testing
 
-- `MessagesClient` trait with a scripted fake for fast loop tests; `wiremock` for HTTP-level tests (headers, retries, request body shape).
-- **Request-shape golden tests:** the `tools` JSON equals the documented definitions (snapshot files); `tool_result` blocks come first in the `user` message; every `tool_use` id is answered; assistant content is echoed unchanged.
-- **Loop scenarios (scripted API):** multi-`tool_use` turn runs in order; `max_tokens` with a dangling `tool_use`; step cap; bash fails, model calls `feedback_tool`, immediate ack, diagnosis request has no `tools` and no main history, valid `output_config.format`, event row finalised; unknown ids resolved via fallback; subagent HTTP 500 gives an `api_error` event; one automatic row per streak; immediate class on 126 / 127 / timeout; accumulating class waits for N=3.
-- **Interview, `/bad`, frustration:** `/bad` with no prior turn writes nothing; empty and `/skip` give `skipped` / `partial`; answers are in the `interviews` table *before* the diagnosis completes (kill the diagnosis task mid-flight and assert the answers survive); a mid-turn frustration call returns `tool_result` immediately and interviews only after `end_turn`; heuristic cooldown; first message of a session does not match; prefill HTTP 500 uses the fallback and still interviews.
-- **Recorder and store:** every bash call produces a `bash_calls` row (successes too) and a `tool_exec` record; redaction at write time (plant `ANTHROPIC_API_KEY` and a `ghp_` token, then scan the JSONL file, the `.db`, the `-wal`, and the CSV for the literals); file modes are `0600` / `0700`; `new_messages` deltas rebuild the exact request body; a truncated last JSONL line is ignored; retention pins sessions cited by events; migrations apply from empty and from each prior `user_version`; two processes write concurrently without errors.
-- **Fingerprints:** table tests for stability (same fingerprint across directories, line numbers, timestamps), separation (different commands or error classes differ), wrapper skipping, `proptest` that normalisation is idempotent.
-- **Metrics:** `streak_rate` and friends against hand-built `bash_calls` fixtures, including retries within one streak, denied calls excluded, replay sessions excluded, Wilson interval against known values.
-- **Struggle detectors:** table tests for each kind, **including negatives**: an edit-test loop with changing output does not fire `retry_loop`; a single `git checkout --` does not fire `undo_edit`; suppression when the window is covered by a reported streak.
-- **Heuristic:** table tests for every frustration pattern and the repeated-correction rule; negatives for innocuous text (word/phrase boundaries; for example "this is a wrong-way street" must not match).
-- **Bash executor (real `bash`, `tempfile`):** `cd`/`export` persist; stdout/stderr separate; exit codes; timeout kills grandchildren (`sleep 300 &`) and restarts; `exit 3` is detected and restarted; large output truncation; 64 MiB cap kill; sentinel forgery does not confuse parsing; stdin is `/dev/null`.
-- **Export:** round-trip through the `csv` reader for commas, quotes, CR/LF, unicode, leading `=`; `proptest` for arbitrary strings; the 52-column header matches the documented list; atomic replace under concurrent exports.
-- **Replay and eval:** scripted API plus a fake `Launcher` for the case builder, seeding, arms, control step, and report; `bwrap` tests (`#[cfg(target_os = "linux")]`, skipped with a notice when unavailable) assert a write outside `$WORK` fails, the network is unreachable, and `ANTHROPIC_API_KEY` is absent in the sandbox; `eval --validate` passes for every committed task.
-- `#[ignore]` live test against the real API, gated on `ANTHROPIC_API_KEY`.
-- `cargo test` is the devenv `enterTest`.
+Property tests use **Hegel** (`hegeltest` 0.54.3, imported as `hegel`). The engine is a native Rust library; no Python server is required. Default 100 cases per test, overridable with `HEGEL_TEST_CASES` or `#[hegel::test(test_cases = N)]`. Failures shrink and can be reproduced with `#[hegel::reproduce_failure("...")]`. The failure database lives at `.hegel/examples` and is gitignored.
+
+- **Hegel properties** (`tests/properties.rs`): redaction (no planted literal or secret-shaped pattern survives, idempotent); CSV RFC 4180 round-trip and formula guard, including `unguard(guard(s)) == s`; truncation (head+tail, cap invariants at the real 30k limit); `normalise` idempotent; `error_class` stable across paths and numbers (all-digit runs stay `<n>`, not `<hex>`); `command_head` skips wrappers; streak machine (ids increase, at most one automatic row per streak, accumulating fires exactly at N); struggle detectors (each kind at most once per turn, disabled never fires, no `NoProgress` after `RetryLoop`, suppression when covered); frustration never on the first turn and is case-insensitive; retention selection (monotonic, cited chat under 365 days never purged); transcript deltas rebuild requests and a torn last line is ignored; SQLite row round-trips including the 52-column CSV export; Wilson bounds; metric rates (`streak_rate` / `error_rate` / `hard_failure_rate` in `0..=100`, `frustration_rate` and `struggle_rate` are per 100 bash calls, not events-per-session).
+- **Unit tests** in the library modules: Wilson known values, diagnosis schema validation, interview statuses via `ScriptedSource`, `is_frustration_call`, frustration and struggle table cases, allowlist / sandbox-limited helpers.
+- **Bash executor** (`tests/bash_session.rs`, real `bash`): `cd`/`export` persist; stdout/stderr separate; exit codes; timeout kills grandchildren (`sleep 300 &`) and restarts the session; `exit 3` is `session_died` and restarts; large output truncation; output-limit kill; sentinel forgery does not end the command; stdin is `/dev/null`; Hegel round-trip of arbitrary output. **bwrap** tests (required on this Linux runner) assert a write outside `$WORK` fails, the network is unreachable, and `ANTHROPIC_API_KEY` is absent in the sandbox.
+- **Agent flows** (`tests/agent_flow.rs`, `ScriptedClient`): a successful `bash_tool` turn; model self-report finalises a diagnosis; one automatic row per streak at N=3 and the model's later call is told "already recorded"; immediate class on exit 127; backstop can be disabled; `retry_loop` struggle; step cap and `max_tokens`; a main-API error keeps `messages` valid; subagent HTTP 500 records `api_error` and a prefill 500 uses the fallback still interviews; `/bad` with no prior turn writes nothing; `/bad` and both frustration paths (heuristic after the first turn, mid-turn model classification) persist interview answers; a planted `sk-ant-` / `ghp_` secret is absent from JSONL, SQLite and CSV, and file modes are `0600` / `0700`; every bash call has a `bash_calls` row and a `tool_exec` record; the 52-column header matches `EVENT_COLUMNS`; migrations apply from `user_version = 1`.
+- **HTTP** (`tests/http_wiremock.rs`, real `HttpClient`): `x-api-key`, `anthropic-version` and `content-type` headers; retries on 529 then 429 (honours `retry-after`); 400 is not retried; retries are capped at 3; transport error when the server is unreachable; a full turn (bash failure, backstop, diagnosis) over HTTP; a diagnosis 500 is recorded as `api_error`.
+- **`eval --validate`:** twelve committed tasks, including that `check.sh` fails before `solution.sh`. Part of `devenv test`.
+- There is no `#[ignore]` live-API test in the suite and no GitHub Actions workflow. Live runs are manual (`feedback_tool` / `scripts/eval-live.sh`) and need a funded `ANTHROPIC_API_KEY`.
+- `devenv test` runs `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, then `cargo run -- eval --validate`.
 
 ---
 
@@ -1239,12 +1242,12 @@ Flag, then env var, then default.
 `bash_tool` runs arbitrary commands as the user, steered by a model that reads untrusted text (files, web pages, command output). Prompt injection through tool output is the main risk. **Commands run without confirmation by default.** That is a deliberate choice: this is a local agent on a machine the user controls, and confirmation at every command would train the user to tap through it. The mitigations below still apply.
 
 - **No confirmation by default.** `FEEDBACK_TOOL_CONFIRM=never`. Opt-in `--confirm` / `FEEDBACK_TOOL_CONFIRM=ask` prints the command and prompts `[y]es / [n]o / [a]lways this session`. Denial returns `is_error` text `User denied this command. Do not retry it unchanged.`, is recorded as `outcome=denied`, and does not count toward the backstop or the metric. When `--confirm` is on, a sentence about denials is appended to the `bash_tool` description.
-- **Allowlist (only meaningful with `--confirm`):** `allow.toml` of command-name prefixes auto-approved without prompting. Matching uses a real shell-word parse, and any command containing `;`, `&&`, `||`, `|`, `&`, `>`, `<`, backticks, `$(` or newlines is never auto-approved. The Anthropic docs call such checks a tripwire, not a boundary, and say the real control is isolation. Same here.
+- **Allowlist (only meaningful with `--confirm`):** `<data dir>/allow.toml` of command-name prefixes auto-approved without prompting. Matching uses a real shell-word parse, and any command containing `;`, `&&`, `||`, `|`, `&`, `>`, `<`, backticks, `$(` or newlines is never auto-approved. The Anthropic docs call such checks a tripwire, not a boundary, and say the real control is isolation. Same here.
 - **Isolation (chat: documented, not implemented):** run the whole process in a container/VM/throwaway box, or wrap the shell with `bwrap`/`nsjail`; run as an unprivileged user; no ambient cloud credentials. The harness runs the session with a minimal env (`PATH`, `HOME`, `TERM`, `LANG` plus an explicit passthrough list), so `ANTHROPIC_API_KEY` is **not** inherited by the shell by default.
 - **Isolation (replay and eval: enforced):** read-only root, temp workdir, no network, cleared env, refuse to run if the sandbox is unavailable ([7.3](#73-side-effects-and-the-sandbox)). Replay executes many model-generated commands unattended, so this is not optional there.
 - **Transcripts and the database hold your prompts, file contents and command output.** Redacted at write time (best effort), `0600` in a `0700` directory, outside the repo, retention-limited ([5.5](#55-redaction-permissions-retention)). Nothing from the data dir is committed; `.gitignore` covers the extensions as a second guard. `export` output is also `0600`.
 - **Subagent, grader and interview:** no tools, fenced data, JSON-only output. Hostile command output or a hostile interview answer can at worst put misleading text in a row. That is also why **model-written text is never injected into the system prompt automatically**: only human-authored pitfalls are, and only when enabled ([6.1](#61-known-pitfalls-injection-optional-off-by-default)).
-- **CI secrets:** the live eval workflow runs on push to `main` only, with `ANTHROPIC_API_KEY` as a repository secret, never on pull requests or forks.
+- **No CI secret:** live evals are local-only (`scripts/eval-live.sh`). This public repo has no GitHub Actions workflow and does not store `ANTHROPIC_API_KEY`.
 - **Public repo:** the harness never reads `gh`/git credentials.
 - **Resource limits:** timeout, 64 MiB output cap, step cap, per-session pending-feedback cap (10), interview cooldown, replay token budget.
 
@@ -1258,7 +1261,7 @@ Ordered so the metric exists before anything is changed to improve it.
 2. **feedback_tool + events + interview:** tool definition, `TranscriptView`, capture, prefill, interview, async diagnosis, `events` / `interviews` / `event_bash_calls`, `/bad`, `export --csv` with auto-export.
 3. **Backstops:** exit-code streak/immediate rules, struggle detectors, frustration heuristic, `trigger` / `struggle_kind` / `frustration_source`, compliance measurement.
 4. **`analyze`:** fingerprint and weighted grouping, desired-outcome-first sampling, analyst call, proposals, `fingerprints` command.
-5. **Replay and eval:** sandboxed `Launcher`, case builder, arms and grader with control, report; eval task format, `eval --validate` in `devenv test`, the initial dozen tasks, `scripts/eval-live.sh` and the push-to-`main` workflow with the regression gate.
+5. **Replay and eval:** sandboxed `Launcher`, case builder, arms and grader with control, report; eval task format, `eval --validate` in `devenv test`, the initial dozen tasks, and local-only `scripts/eval-live.sh`.
 6. **Later:** known-pitfalls injection (after a baseline), streaming, a built-in `bash_20250124` mode (A/B on the eval suite), a container sandbox backend, working-tree-hash undo detection, `reindex` (rebuild SQLite from transcripts), re-diagnosis of old events with a newer subagent prompt, multi-turn replay.
 
 ---
@@ -1299,12 +1302,12 @@ Not verified against the docs and therefore design choices: retry/backoff policy
 9. **One row per event, with per-call detail normalised** (was "one row per event vs per command"). Both exist now: `events` (+ `event_bash_calls`) and `bash_calls`; the flat CSV is per event, `export --table bash_calls` is per command. No JSON arrays of commands.
 10. **Prompts are embedded at compile time, with a runtime override** (`FEEDBACK_TOOL_PROMPTS_DIR`). Embedding keeps default behaviour reproducible and `prompt_version` meaningful; the override is what replay and local experiments need, and every version's text is stored in `prompt_versions`.
 11. **Non-streaming in v1; `anthropic-version` pinned to the docs' `2026-10-21`, overridable.** Streaming adds SSE parsing and partial-`tool_use` handling that the first milestones do not need.
-12. **Data location:** `${XDG_DATA_HOME:-~/.local/share}/feedback_tool/`, overridable. CSV is auto-exported there. (Whether you ever *share* it is still open, below.)
+12. **Data location:** `${XDG_DATA_HOME:-~/.local/share}/feedback_tool/`, overridable. CSV is auto-exported there. There is no anonymised export (defaults below).
 13. **SQLite is primary; CSV is derived.** Reasons in [section 5](#5-data-and-storage). Regenerating the CSV atomically removes the file-locking code.
 14. **Recording and metric first.** Transcripts and `bash_calls` land in milestone 1, so a baseline `streak_rate` exists before any prompt is changed. The primary metric is **streaks per 100 bash calls**, not raw error rate, with a frustration-rate guardrail.
 15. **Replay is sandboxed single-turn replay, honestly limited** ([7.5](#75-limits-stated-plainly)); eval is replay's runner with scripted tasks and script checks. Replay refuses to run unsandboxed.
 16. **Pitfalls injection is optional, human-authored, and off by default** ([6.1](#61-known-pitfalls-injection-optional-off-by-default)).
-17. **Eval in CI is two-layer:** offline validation in `devenv test`; live runs on push to `main` with a secret, never on PRs/forks. No `nix flake check`.
+17. **Eval is two-layer:** offline validation in `devenv test`; live runs are local-only via `scripts/eval-live.sh` (no GitHub Actions workflow, no repository secret). No `nix flake check`.
 18. **Cut or deferred, with reasons:**
     - Live CSV append and `fd-lock`: replaced by atomic regeneration from SQLite.
     - A `turns` table and a `messages` table: the transcript is the message store; turn denominators are not needed for the metric.
@@ -1314,10 +1317,12 @@ Not verified against the docs and therefore design choices: retry/backoff policy
     - Per-event environment blob: replaced by session-level env plus a small live delta.
     - Struggle kind `no_progress` is kept but is the weakest signal; it is the first thing to remove if it proves noisy.
 
-### Still open
+### Defaults taken for the remaining questions
 
-1. **Sharing and anonymisation.** Do you ever share the exported CSV or a transcript? If so, an `export --anonymise` (hostname, username, repo names, stricter redaction) is worth building; if not, we skip it.
-2. **Retention defaults.** 30 days for unreferenced transcripts and 365 for those cited by an event: right? Should old transcripts be gzip-compressed instead of deleted?
-3. **Target platforms.** Replay/eval sandboxing uses `bwrap` (Linux). Is Linux the only target for those, or do you need macOS (which would mean a container backend)?
-4. **Live eval budget and where it runs.** A push-to-`main` GitHub Actions workflow with an `ANTHROPIC_API_KEY` secret, or local-only (`scripts/eval-live.sh`)? And a token budget per run you are comfortable with.
-5. **Pitfalls injection.** Leave it off until a baseline exists (as designed), or do you want it on from the start?
+These were left open in the design revision and are now decided as follows (no further product question outstanding for v1):
+
+1. **No anonymised export.** `export --anonymise` is not implemented. The CSV and transcripts stay local, redacted at write time as in [5.5](#55-redaction-permissions-retention).
+2. **Retention as designed.** 30 days for unreferenced chat transcripts, 365 days for transcripts cited by a feedback event, 30 days for replay/eval sessions. Purged transcripts are deleted, not gzipped. `feedback_tool gc` applies this, and a chat session also runs `gc` at start.
+3. **Replay and eval are Linux-only.** They require `bwrap` (installed via `devenv.nix` `packages = [ pkgs.bubblewrap ]`). There is no macOS/container backend.
+4. **Live evals are local-only.** `scripts/eval-live.sh` (`EVAL_REPS` default 3, `EVAL_BUDGET_TOKENS` default 2,000,000). No GitHub Actions workflow, no repository secret.
+5. **Known pitfalls stay off** (`FEEDBACK_TOOL_PITFALLS=0`) until a human opts in.
