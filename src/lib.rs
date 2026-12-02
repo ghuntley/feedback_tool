@@ -1,6 +1,7 @@
 //! feedback_tool: a chat CLI on the Anthropic Messages API with `bash_tool`
 //! and `feedback_tool`, recording, diagnosis, metrics, replay and eval.
 
+pub mod agent;
 pub mod api;
 pub mod config;
 pub mod detect;
